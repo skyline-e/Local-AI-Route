@@ -284,8 +284,9 @@ fn launch_app_bundle_via_nsworkspace(
                     Ok(pid as u32)
                 } else {
                     Err(format!(
-                        "NSWorkspace launched app but returned invalid PID: {}",
-                        pid
+                        "NSWorkspace launched app but returned invalid PID: {} (terminated={})",
+                        pid,
+                        app_ref.isTerminated()
                     ))
                 }
             } else {
@@ -1092,15 +1093,36 @@ mod tests {
             }
         }
 
-        fn compile_probe_binary(src_dir: &Path, out_bin: &Path, report_path: &Path) {
+        fn compile_probe_binary(
+            src_dir: &Path,
+            out_bin: &Path,
+            report_path: &Path,
+            use_appkit: bool,
+        ) {
             let report_escaped = report_path
                 .to_string_lossy()
                 .replace('\\', "\\\\")
                 .replace('"', "\\\"");
             let tmp_report_escaped = format!("{}.tmp", report_escaped);
 
-            let c_source = format!(
-                r#"#include <signal.h>
+            let cocoa_import = if use_appkit {
+                "#import <Cocoa/Cocoa.h>\n"
+            } else {
+                ""
+            };
+            let wait_body = if use_appkit {
+                r#"    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [app finishLaunching];
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:15.0]];
+    }"#
+            } else {
+                "    sleep(15);"
+            };
+
+            let source = format!(
+                r#"{cocoa_import}#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -1134,20 +1156,26 @@ int main(int argc, char **argv) {{
         fclose(f);
         rename("{tmp}", "{final_path}");
     }}
-    sleep(15);
+{wait_body}
     return 0;
 }}
 "#,
+                cocoa_import = cocoa_import,
                 tmp = tmp_report_escaped,
                 final_path = report_escaped,
+                wait_body = wait_body,
             );
 
-            let src_file = src_dir.join("probe.c");
-            fs::write(&src_file, c_source).expect("write probe.c");
+            let src_file = src_dir.join(if use_appkit { "probe.m" } else { "probe.c" });
+            fs::write(&src_file, source).expect("write probe source");
 
-            let output = Command::new("clang")
+            let mut cmd = Command::new("clang");
+            cmd.arg("-O2");
+            if use_appkit {
+                cmd.args(["-fobjc-arc", "-framework", "Cocoa"]);
+            }
+            let output = cmd
                 .args([
-                    "-O2",
                     &src_file.to_string_lossy(),
                     "-o",
                     &out_bin.to_string_lossy(),
@@ -1175,7 +1203,7 @@ int main(int argc, char **argv) {{
             fs::create_dir_all(&macos_dir).expect("create bundle dirs");
 
             let exe_path = macos_dir.join(exe_name);
-            compile_probe_binary(root, &exe_path, report_path);
+            compile_probe_binary(root, &exe_path, report_path, true);
 
             let plist = format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1396,7 +1424,7 @@ int main(int argc, char **argv) {{
             let tmp = tempfile::tempdir().expect("tempdir");
             let report_path = tmp.path().join("report_cli.txt");
             let cli_bin = tmp.path().join("lar_cli_probe");
-            compile_probe_binary(tmp.path(), &cli_bin, &report_path);
+            compile_probe_binary(tmp.path(), &cli_bin, &report_path, false);
 
             let cli_str = cli_bin.to_string_lossy().to_string();
             assert_eq!(resolve_app_bundle_for_launch(&cli_str, &cli_str), None);

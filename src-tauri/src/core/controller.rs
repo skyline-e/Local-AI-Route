@@ -25,12 +25,16 @@ pub fn is_versioned_package_path(path: &str) -> bool {
         || norm.contains("\\app-")
 }
 
-pub fn is_cli_binary_for_app(app_id: &str, path: &str) -> bool {
-    let fname = Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
+fn path_file_name_lower(path: &str) -> String {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
         .unwrap_or("")
-        .to_lowercase();
+        .to_lowercase()
+}
+
+pub fn is_cli_binary_for_app(app_id: &str, path: &str) -> bool {
+    let fname = path_file_name_lower(path);
     match app_id {
         "factory" => matches!(fname.as_str(), "droid.exe" | "droid" | "dsw.exe" | "dsw"),
         _ => false,
@@ -253,7 +257,7 @@ fn is_same_app_family(spec_path: &Path, spec_path_norm: &str, exe_path: &Path, e
 }
 
 fn is_process_alive(proc: &sysinfo::Process) -> bool {
-    !matches!(proc.status(), ProcessStatus::Zombie)
+    !matches!(proc.status(), ProcessStatus::Zombie | ProcessStatus::Dead)
 }
 
 struct SpecMatchContext {
@@ -269,18 +273,9 @@ impl SpecMatchContext {
             return None;
         }
         let effective_exe = crate::platforms::resolve_executable_for_launch(&spec.exe_path);
-        let spec_path = Path::new(&effective_exe);
         let spec_path_norm = effective_exe.replace('/', "\\").to_lowercase();
-        let target_file_name = spec_path
-            .file_name()
-            .and_then(|f| f.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let raw_target_file_name = Path::new(&spec.exe_path)
-            .file_name()
-            .and_then(|f| f.to_str())
-            .unwrap_or("")
-            .to_lowercase();
+        let target_file_name = path_file_name_lower(&effective_exe);
+        let raw_target_file_name = path_file_name_lower(&spec.exe_path);
         Some(Self {
             effective_exe,
             spec_path_norm,
@@ -740,6 +735,19 @@ fn kill_pid_set(sys: &System, tracked: &HashMap<u32, ProcessIdentity>) {
     let _ = sys;
 }
 
+/// Refreshes process state after sending a termination signal.
+///
+/// On macOS, `sysinfo 0.33`'s incremental `update_process` does not refresh `pbi_status`
+/// to `SZOMB`, so we recreate `System` here (rather than on every UI polling tick) to
+/// ensure newly zombied PIDs are recognized as exited.
+fn refresh_processes_after_stop_signal(sys: &mut System) {
+    #[cfg(target_os = "macos")]
+    {
+        *sys = System::new();
+    }
+    refresh_processes_for_inspection(sys, false);
+}
+
 /// Sends a graceful close signal (WM_CLOSE on Windows, SIGTERM on Unix) to the given PIDs.
 pub fn graceful_stop_pids(pids: &[u32]) {
     if !pids.is_empty() {
@@ -771,7 +779,7 @@ pub fn force_stop_target(
     for _ in 0..12 {
         kill_pid_set(&sys, &tracked);
         std::thread::sleep(std::time::Duration::from_millis(80));
-        refresh_processes_for_inspection(&mut sys, false);
+        refresh_processes_after_stop_signal(&mut sys);
 
         tracked = retain_live_identities(&sys, tracked);
         let live_pids: Vec<u32> = tracked.keys().copied().collect();
@@ -827,7 +835,7 @@ pub fn ensure_stopped_before_relaunch(pids: &[u32], allow_force_kill: bool) -> b
 
     for _ in 0..6 {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        refresh_processes_for_inspection(&mut sys, false);
+        refresh_processes_after_stop_signal(&mut sys);
         tracked_tree = retain_live_identities(&sys, tracked_tree);
 
         let live_roots: Vec<u32> = retain_live_identities(&sys, root_identities.clone())
@@ -859,7 +867,7 @@ pub fn ensure_stopped_before_relaunch(pids: &[u32], allow_force_kill: bool) -> b
 
         kill_pid_set(&sys, &tracked_tree);
         std::thread::sleep(std::time::Duration::from_millis(80));
-        refresh_processes_for_inspection(&mut sys, false);
+        refresh_processes_after_stop_signal(&mut sys);
     }
 
     retain_live_identities(&sys, tracked_tree).is_empty()
@@ -884,6 +892,10 @@ mod tests {
 
     #[test]
     fn test_is_cli_binary_for_app() {
+        assert_eq!(
+            path_file_name_lower("/Applications/Antigravity.app/"),
+            "antigravity.app"
+        );
         assert!(is_cli_binary_for_app("factory", r"C:\Users\apuser\bin\droid.exe"));
         assert!(is_cli_binary_for_app("factory", r"/usr/local/bin/droid"));
         assert!(!is_cli_binary_for_app("custom-app", r"C:\Users\apuser\bin\droid.exe"));
