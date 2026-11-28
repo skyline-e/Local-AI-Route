@@ -1,8 +1,11 @@
 use super::models::{AppRuntimeState, ProxyConfig, RunStatus, TargetAppSpec};
-use super::proxy::{build_proxy_env_vars, format_chromium_bypass_list, PROXY_ENV_KEYS};
+use super::proxy::{build_proxy_env_vars, format_chromium_bypass_list};
+#[cfg(not(target_os = "macos"))]
+use super::proxy::PROXY_ENV_KEYS;
 use crate::platforms::{force_kill_pid, is_protected_pid, request_graceful_close};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
+#[cfg(any(not(target_os = "macos"), test))]
 use std::process::Command;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
@@ -483,99 +486,113 @@ pub fn launch_target(spec: &TargetAppSpec, proxy: &ProxyConfig) -> Result<u32, S
     }
 
     let resolved_exe = crate::platforms::resolve_executable_for_launch(&spec.exe_path);
-    let mut cmd = Command::new(&resolved_exe);
-    let exe_low = resolved_exe.replace('/', "\\").to_lowercase();
-    if !exe_low.contains("\\windowsapps\\") {
-        if let Some(parent) = Path::new(&resolved_exe).parent() {
-            if parent.is_dir() {
-                cmd.current_dir(parent);
-            }
-        }
-    }
 
     if spec.id == "gemini" {
         sync_gemini_profile_proxy(proxy, spec.proxy_enabled);
     }
 
     let mut cli_args = crate::platforms::resolve_launch_extra_args(&spec.exe_path, &resolved_exe);
-    if !cli_args.is_empty() {
-        cmd.args(&cli_args);
-    }
-
-    let mut env_vars: Vec<(String, String)> = Vec::new();
-    if spec.proxy_enabled {
+    let env_vars: Vec<(String, String)> = if spec.proxy_enabled {
         let proxy_url = proxy.url();
         let bypass_list = format_chromium_bypass_list(&proxy.no_proxy);
 
         if spec.id != "gemini" {
-            let proxy_arg = format!("--proxy-server={}", proxy_url);
-            let bypass_arg = format!("--proxy-bypass-list={}", bypass_list);
-            cmd.arg(&proxy_arg);
-            cmd.arg(&bypass_arg);
-            cli_args.push(proxy_arg);
-            cli_args.push(bypass_arg);
+            cli_args.push(format!("--proxy-server={}", proxy_url));
+            cli_args.push(format!("--proxy-bypass-list={}", bypass_list));
         }
-        cmd.arg("--disable-quic");
         cli_args.push("--disable-quic".to_string());
 
-        env_vars = build_proxy_env_vars(proxy);
-        for (k, v) in &env_vars {
-            cmd.env(k, v);
-        }
+        build_proxy_env_vars(proxy)
     } else {
-        for &k in PROXY_ENV_KEYS {
-            cmd.env_remove(k);
-        }
+        Vec::new()
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        crate::platforms::macos::launch_target_process(
+            &spec.exe_path,
+            &resolved_exe,
+            &cli_args,
+            &env_vars,
+            spec.proxy_enabled,
+        )
     }
 
-    match cmd.spawn() {
-        Ok(child) => Ok(child.id()),
-        Err(e) => {
-            #[cfg(target_os = "windows")]
-            {
-                let raw_err = e.raw_os_error();
-                let is_access_or_elevation = raw_err == Some(5)
-                    || raw_err == Some(740)
-                    || e.kind() == std::io::ErrorKind::PermissionDenied;
-                if is_access_or_elevation {
-                    // 1. Try MSIX ApplicationActivationManager COM activation (for Store / WindowsApps packages)
-                    if let Ok(pid) = crate::platforms::windows::activate_msix_application(
-                        &spec.id,
-                        &resolved_exe,
-                        &cli_args,
-                    )
-                    .or_else(|_| {
-                        crate::platforms::windows::activate_msix_application(
-                            &spec.id,
-                            &spec.exe_path,
-                            &cli_args,
-                        )
-                    }) {
-                        return Ok(pid);
-                    }
-
-                    // 2. Fallback to ShellExecuteExW for apps requiring UAC elevation (os error 740 / RunAsAdmin)
-                    // or shell-mediated execution (os error 5 on reparse points / protected launchers)
-                    let work_dir = if !exe_low.contains("\\windowsapps\\") {
-                        Path::new(&resolved_exe)
-                            .parent()
-                            .filter(|p| p.is_dir())
-                            .map(|p| p.to_string_lossy().to_string())
-                    } else {
-                        None
-                    };
-                    if let Ok(pid) = crate::platforms::windows::shell_execute_application(
-                        &resolved_exe,
-                        &cli_args,
-                        work_dir.as_deref(),
-                        &env_vars,
-                        spec.proxy_enabled,
-                    ) {
-                        return Ok(pid);
-                    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = Command::new(&resolved_exe);
+        let exe_low = resolved_exe.replace('/', "\\").to_lowercase();
+        if !exe_low.contains("\\windowsapps\\") {
+            if let Some(parent) = Path::new(&resolved_exe).parent() {
+                if parent.is_dir() {
+                    cmd.current_dir(parent);
                 }
             }
-            Err(format!("Failed to spawn process: {}", e))
+        }
+
+        if !cli_args.is_empty() {
+            cmd.args(&cli_args);
+        }
+
+        if spec.proxy_enabled {
+            for (k, v) in &env_vars {
+                cmd.env(k, v);
+            }
+        } else {
+            for &k in PROXY_ENV_KEYS {
+                cmd.env_remove(k);
+            }
+        }
+
+        match cmd.spawn() {
+            Ok(child) => Ok(child.id()),
+            Err(e) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let raw_err = e.raw_os_error();
+                    let is_access_or_elevation = raw_err == Some(5)
+                        || raw_err == Some(740)
+                        || e.kind() == std::io::ErrorKind::PermissionDenied;
+                    if is_access_or_elevation {
+                        // 1. Try MSIX ApplicationActivationManager COM activation (for Store / WindowsApps packages)
+                        if let Ok(pid) = crate::platforms::windows::activate_msix_application(
+                            &spec.id,
+                            &resolved_exe,
+                            &cli_args,
+                        )
+                        .or_else(|_| {
+                            crate::platforms::windows::activate_msix_application(
+                                &spec.id,
+                                &spec.exe_path,
+                                &cli_args,
+                            )
+                        }) {
+                            return Ok(pid);
+                        }
+
+                        // 2. Fallback to ShellExecuteExW for apps requiring UAC elevation (os error 740 / RunAsAdmin)
+                        // or shell-mediated execution (os error 5 on reparse points / protected launchers)
+                        let work_dir = if !exe_low.contains("\\windowsapps\\") {
+                            Path::new(&resolved_exe)
+                                .parent()
+                                .filter(|p| p.is_dir())
+                                .map(|p| p.to_string_lossy().to_string())
+                        } else {
+                            None
+                        };
+                        if let Ok(pid) = crate::platforms::windows::shell_execute_application(
+                            &resolved_exe,
+                            &cli_args,
+                            work_dir.as_deref(),
+                            &env_vars,
+                            spec.proxy_enabled,
+                        ) {
+                            return Ok(pid);
+                        }
+                    }
+                }
+                Err(format!("Failed to spawn process: {}", e))
+            }
         }
     }
 }

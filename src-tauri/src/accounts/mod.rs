@@ -833,10 +833,18 @@ pub async fn switch_account(
     // 4. Restart target app if it was running and configuration was passed
     let mut restarted = false;
     if had_running_processes {
-        if let (Some(target), Some(p)) = (target_spec, proxy) {
+        if let (Some(target), Some(p)) = (target_spec.cloned(), proxy.cloned()) {
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            if launch_target(target, p).is_ok() {
-                restarted = true;
+            match tokio::task::spawn_blocking(move || launch_target(&target, &p)).await {
+                Ok(Ok(_)) => {
+                    restarted = true;
+                }
+                Ok(Err(e)) => {
+                    eprintln!("[WARN] Failed to relaunch target app after account switch: {}", e);
+                }
+                Err(e) => {
+                    eprintln!("[WARN] Relaunch task failed after account switch: {}", e);
+                }
             }
         }
     }

@@ -197,7 +197,9 @@ pub async fn launch_app(
         }
     }
 
-    let child_pid = launch_target(&target, &proxy)?;
+    let child_pid = tokio::task::spawn_blocking(move || launch_target(&target, &proxy))
+        .await
+        .map_err(|e| format!("Launch task error: {}", e))??;
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
     Ok(child_pid)
 }

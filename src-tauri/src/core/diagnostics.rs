@@ -3,6 +3,18 @@ use super::models::{CheckStatus, DiagItem, DiagReport, ProxyConfig, TargetAppSpe
 use std::time::Duration;
 use sysinfo::{Pid, System};
 
+fn find_active_https_proxy_env(envs: &[std::ffi::OsString]) -> Option<String> {
+    envs.iter().find_map(|e| {
+        let s = e.to_string_lossy();
+        let (k, v) = s.split_once('=')?;
+        if k.eq_ignore_ascii_case("HTTPS_PROXY") && !v.trim().is_empty() {
+            Some(s.into_owned())
+        } else {
+            None
+        }
+    })
+}
+
 pub fn redact_path(input: &str) -> String {
     let mut out = input.to_string();
     if let Some(home) = dirs::home_dir() {
@@ -209,10 +221,8 @@ pub async fn run_diagnostics(spec: &TargetAppSpec, proxy: &ProxyConfig) -> DiagR
                         }
                     }
                     let envs = proc.environ();
-                    let https_proxy = envs
-                        .iter()
-                        .find(|e| e.to_string_lossy().to_ascii_uppercase().starts_with("HTTPS_PROXY="));
-                    matched_children.push((name, *pid, https_proxy.map(|s| s.to_string_lossy().to_string())));
+                    let https_proxy = find_active_https_proxy_env(envs);
+                    matched_children.push((name, *pid, https_proxy));
                 }
             }
         }
@@ -233,10 +243,8 @@ pub async fn run_diagnostics(spec: &TargetAppSpec, proxy: &ProxyConfig) -> DiagR
                             let pid_u32 = pid.as_u32();
                             tree_pids.insert(pid_u32);
                             let envs = proc.environ();
-                            let https_proxy = envs
-                                .iter()
-                                .find(|e| e.to_string_lossy().to_ascii_uppercase().starts_with("HTTPS_PROXY="));
-                            matched_children.push((name, pid_u32, https_proxy.map(|s| s.to_string_lossy().to_string())));
+                            let https_proxy = find_active_https_proxy_env(envs);
+                            matched_children.push((name, pid_u32, https_proxy));
                         }
                     }
                 }
@@ -354,5 +362,30 @@ pub async fn run_diagnostics(spec: &TargetAppSpec, proxy: &ProxyConfig) -> DiagR
         timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         items,
         raw_summary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn test_find_active_https_proxy_env_ignores_empty_values() {
+        let empty_envs = vec![
+            OsString::from("PATH=/usr/bin"),
+            OsString::from("HTTPS_PROXY="),
+            OsString::from("https_proxy=   "),
+        ];
+        assert_eq!(find_active_https_proxy_env(&empty_envs), None);
+
+        let active_envs = vec![
+            OsString::from("HTTPS_PROXY="),
+            OsString::from("https_proxy=http://127.0.0.1:7890"),
+        ];
+        assert_eq!(
+            find_active_https_proxy_env(&active_envs),
+            Some("https_proxy=http://127.0.0.1:7890".to_string())
+        );
     }
 }
