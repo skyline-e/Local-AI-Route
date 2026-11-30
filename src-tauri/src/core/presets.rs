@@ -9,6 +9,7 @@ pub fn builtin_presets() -> Vec<TargetAppSpec> {
             builtin: true,
             exe_path: String::new(),
             proxy_enabled: true,
+            launch_args: None,
             probe_urls: vec!["https://chatgpt.com/".into()],
             child_process_patterns: vec![],
             sidecar_cmdline_regex: String::new(),
@@ -21,6 +22,7 @@ pub fn builtin_presets() -> Vec<TargetAppSpec> {
             builtin: true,
             exe_path: String::new(),
             proxy_enabled: true,
+            launch_args: None,
             probe_urls: vec!["https://claude.ai/".into()],
             child_process_patterns: vec![],
             sidecar_cmdline_regex: String::new(),
@@ -33,6 +35,7 @@ pub fn builtin_presets() -> Vec<TargetAppSpec> {
             builtin: true,
             exe_path: String::new(),
             proxy_enabled: true,
+            launch_args: None,
             probe_urls: vec![
                 "https://www.google.com/generate_204".into(),
                 "https://gemini.google.com/".into(),
@@ -49,6 +52,7 @@ pub fn builtin_presets() -> Vec<TargetAppSpec> {
             builtin: true,
             exe_path: String::new(),
             proxy_enabled: true,
+            launch_args: None,
             probe_urls: vec![
                 "https://www.google.com/generate_204".into(),
                 "https://generativelanguage.googleapis.com/".into(),
@@ -71,6 +75,7 @@ pub fn builtin_presets() -> Vec<TargetAppSpec> {
             builtin: true,
             exe_path: String::new(),
             proxy_enabled: true,
+            launch_args: None,
             probe_urls: vec![
                 "https://www.google.com/generate_204".into(),
                 "https://generativelanguage.googleapis.com/".into(),
@@ -92,6 +97,7 @@ pub fn builtin_presets() -> Vec<TargetAppSpec> {
             builtin: true,
             exe_path: String::new(),
             proxy_enabled: true,
+            launch_args: None,
             probe_urls: vec![
                 "https://factory.ai/".into(),
                 "https://api.factory.ai/".into(),
@@ -113,6 +119,7 @@ pub fn get_effective_targets(settings: &AppSettings) -> Vec<TargetAppSpec> {
         if let Some(ov) = settings.targets.get(&target.id) {
             target.exe_path = ov.exe_path.clone();
             target.proxy_enabled = ov.proxy_enabled;
+            target.launch_args = ov.launch_args.clone();
         }
     }
     for custom in &settings.custom_apps {

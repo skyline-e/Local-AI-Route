@@ -60,6 +60,8 @@ impl ProxyConfig {
 pub struct TargetOverride {
     pub exe_path: String,
     pub proxy_enabled: bool,
+    #[serde(default)]
+    pub launch_args: Option<String>,
 }
 
 impl Default for TargetOverride {
@@ -67,6 +69,7 @@ impl Default for TargetOverride {
         Self {
             exe_path: String::new(),
             proxy_enabled: true,
+            launch_args: None,
         }
     }
 }
@@ -79,6 +82,8 @@ pub struct TargetAppSpec {
     pub builtin: bool,
     pub exe_path: String,
     pub proxy_enabled: bool,
+    #[serde(default)]
+    pub launch_args: Option<String>,
     pub probe_urls: Vec<String>,
     pub child_process_patterns: Vec<String>,
     pub sidecar_cmdline_regex: String,

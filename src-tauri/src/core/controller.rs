@@ -72,6 +72,90 @@ pub fn extract_proxy_arg(cmd: &[String]) -> Option<String> {
     None
 }
 
+fn normalize_proxy_authority(proxy_arg: &str) -> String {
+    let trimmed = proxy_arg.trim().trim_matches('"').to_lowercase();
+    let without_scheme = if let Some((_, rest)) = trimmed.split_once("://") {
+        rest
+    } else {
+        trimmed.as_str()
+    };
+    without_scheme.trim_end_matches('/').to_string()
+}
+
+fn proxy_arg_matches_authority(detected: &str, expected_auth: &str) -> bool {
+    if expected_auth.is_empty() {
+        return false;
+    }
+    detected
+        .split(|c: char| c == ';' || c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .any(|part| {
+            let candidate = part
+                .split_once('=')
+                .map(|(_, rhs)| rhs)
+                .unwrap_or(part);
+            normalize_proxy_authority(candidate) == expected_auth
+        })
+}
+
+fn determine_run_status(
+    spec: &TargetAppSpec,
+    proxy: &ProxyConfig,
+    detected_proxy: Option<&str>,
+) -> RunStatus {
+    if spec.id == "gemini" {
+        let expected_authority = proxy.authority().to_lowercase();
+        return if !spec.proxy_enabled {
+            if detected_proxy.is_none() {
+                RunStatus::RunningDirect
+            } else {
+                RunStatus::RestartNeeded
+            }
+        } else {
+            match detected_proxy {
+                Some(detected) => {
+                    if proxy_arg_matches_authority(detected, &expected_authority) {
+                        RunStatus::RunningProxied
+                    } else {
+                        RunStatus::RestartNeeded
+                    }
+                }
+                None => RunStatus::RunningUnproxied,
+            }
+        };
+    }
+
+    let expected_cli_proxy = extract_proxy_arg(&resolve_effective_launch_args(spec, proxy));
+    match expected_cli_proxy {
+        Some(expected) => {
+            let expected_auth = normalize_proxy_authority(&expected);
+            match detected_proxy {
+                Some(detected) => {
+                    if detected.trim().eq_ignore_ascii_case(expected.trim())
+                        || proxy_arg_matches_authority(detected, &expected_auth)
+                    {
+                        RunStatus::RunningProxied
+                    } else {
+                        RunStatus::RestartNeeded
+                    }
+                }
+                None => RunStatus::RunningUnproxied,
+            }
+        }
+        None => {
+            if detected_proxy.is_none() {
+                if spec.proxy_enabled {
+                    RunStatus::RunningProxied
+                } else {
+                    RunStatus::RunningDirect
+                }
+            } else {
+                RunStatus::RestartNeeded
+            }
+        }
+    }
+}
+
 pub fn get_gemini_profile_proxy() -> Option<String> {
     if let Some(appdata) = dirs::config_dir() {
         for sub in &["gemini", "Gemini", "Google/Gemini", "google-gemini"] {
@@ -421,27 +505,7 @@ pub fn inspect_app_state(sys: &System, spec: &TargetAppSpec, proxy: &ProxyConfig
     } else {
         extract_proxy_arg(&main_cmdline)
     };
-    let expected_authority = proxy.authority().to_lowercase();
-
-    let status = if !spec.proxy_enabled {
-        if detected_proxy.is_none() {
-            RunStatus::RunningDirect
-        } else {
-            RunStatus::RestartNeeded
-        }
-    } else {
-        match detected_proxy {
-            Some(ref detected) => {
-                let det_low = detected.to_lowercase();
-                if det_low.contains(&expected_authority) {
-                    RunStatus::RunningProxied
-                } else {
-                    RunStatus::RestartNeeded
-                }
-            }
-            None => RunStatus::RunningUnproxied,
-        }
-    };
+    let status = determine_run_status(spec, proxy, detected_proxy.as_deref());
 
     AppRuntimeState {
         app_id: spec.id.clone(),
@@ -475,6 +539,165 @@ pub fn collect_process_tree(sys: &System, root_pids: &[u32]) -> HashSet<u32> {
     all
 }
 
+/// Parses a custom launch arguments string into individual CLI arguments.
+///
+/// - Splits on whitespace outside quotes.
+/// - Single quotes (`'...'`) preserve all characters literally until the matching `'`.
+/// - Double quotes (`"..."`) preserve whitespace and single quotes; backslashes are
+///   only treated as escapes immediately before `"` (following Windows/MSVCRT rules)
+///   so Windows paths like `"C:\Users\My Name\Data"` keep their backslashes intact.
+pub fn parse_launch_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+
+        if in_double {
+            if ch == '\\' {
+                let mut slash_count = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    slash_count += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    for _ in 0..(slash_count / 2) {
+                        current.push('\\');
+                    }
+                    if slash_count % 2 == 1 {
+                        chars.next();
+                        current.push('"');
+                    }
+                } else {
+                    for _ in 0..slash_count {
+                        current.push('\\');
+                    }
+                }
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            if in_token {
+                args.push(std::mem::take(&mut current));
+                in_token = false;
+            }
+        } else if ch == '\'' {
+            in_single = true;
+            in_token = true;
+        } else if ch == '"' {
+            in_double = true;
+            in_token = true;
+        } else {
+            current.push(ch);
+            in_token = true;
+        }
+    }
+
+    if in_token {
+        args.push(current);
+    }
+
+    args
+}
+
+fn quote_arg_value(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in val.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Formats CLI arguments into an editable string that round-trips through `parse_launch_args`.
+pub fn format_launch_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            let needs_quoting = arg.is_empty()
+                || arg.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'');
+            if !needs_quoting {
+                return arg.clone();
+            }
+            if let Some((flag, val)) = arg.split_once('=') {
+                if !flag.is_empty()
+                    && !flag.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'')
+                {
+                    return format!("{}={}", flag, quote_arg_value(val));
+                }
+            }
+            quote_arg_value(arg)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Builds the default CLI arguments for a target based on its platform, proxy mode, and proxy config.
+pub fn build_default_launch_args(spec: &TargetAppSpec, proxy: &ProxyConfig) -> Vec<String> {
+    let mut cli_args = if !spec.exe_path.is_empty() {
+        let resolved_exe = crate::platforms::resolve_executable_for_launch(&spec.exe_path);
+        crate::platforms::resolve_launch_extra_args(&spec.exe_path, &resolved_exe)
+    } else {
+        Vec::new()
+    };
+
+    if spec.proxy_enabled {
+        let proxy_url = proxy.url();
+        let bypass_list = format_chromium_bypass_list(&proxy.no_proxy);
+
+        if spec.id != "gemini" {
+            cli_args.push(format!("--proxy-server={}", proxy_url));
+            cli_args.push(format!("--proxy-bypass-list={}", bypass_list));
+        }
+        cli_args.push("--disable-quic".to_string());
+    }
+
+    cli_args
+}
+
+/// Resolves the final CLI arguments used when launching a target:
+/// uses custom `launch_args` verbatim when set, otherwise falls back to `build_default_launch_args`.
+pub fn resolve_effective_launch_args(spec: &TargetAppSpec, proxy: &ProxyConfig) -> Vec<String> {
+    match &spec.launch_args {
+        Some(custom) => parse_launch_args(custom),
+        None => build_default_launch_args(spec, proxy),
+    }
+}
+
 pub fn launch_target(spec: &TargetAppSpec, proxy: &ProxyConfig) -> Result<u32, String> {
     if spec.exe_path.is_empty() || !is_executable_present(Path::new(&spec.exe_path)) {
         return Err(format!("Target executable does not exist: {}", spec.exe_path));
@@ -486,17 +709,8 @@ pub fn launch_target(spec: &TargetAppSpec, proxy: &ProxyConfig) -> Result<u32, S
         sync_gemini_profile_proxy(proxy, spec.proxy_enabled);
     }
 
-    let mut cli_args = crate::platforms::resolve_launch_extra_args(&spec.exe_path, &resolved_exe);
+    let cli_args = resolve_effective_launch_args(spec, proxy);
     let env_vars: Vec<(String, String)> = if spec.proxy_enabled {
-        let proxy_url = proxy.url();
-        let bypass_list = format_chromium_bypass_list(&proxy.no_proxy);
-
-        if spec.id != "gemini" {
-            cli_args.push(format!("--proxy-server={}", proxy_url));
-            cli_args.push(format!("--proxy-bypass-list={}", bypass_list));
-        }
-        cli_args.push("--disable-quic".to_string());
-
         build_proxy_env_vars(proxy)
     } else {
         Vec::new()
@@ -1030,6 +1244,7 @@ mod tests {
             builtin: false,
             exe_path: String::new(),
             proxy_enabled: false,
+            launch_args: None,
             probe_urls: vec![],
             child_process_patterns: vec![],
             sidecar_cmdline_regex: String::new(),
@@ -1041,5 +1256,175 @@ mod tests {
 
         refresh_processes_for_inspection(&mut sys, false);
         assert!(retain_live_identities(&sys, seeds).is_empty());
+    }
+
+    #[test]
+    fn test_parse_launch_args() {
+        assert!(parse_launch_args("").is_empty());
+        assert!(parse_launch_args("   \t\r\n  ").is_empty());
+
+        assert_eq!(
+            parse_launch_args("--disable-gpu --remote-debugging-port=9222"),
+            vec!["--disable-gpu", "--remote-debugging-port=9222"]
+        );
+
+        assert_eq!(
+            parse_launch_args(r#"--user-data-dir="C:\Users\My Name\Data" --flag='a b "c" \d'"#),
+            vec![
+                r"--user-data-dir=C:\Users\My Name\Data",
+                r#"--flag=a b "c" \d"#
+            ]
+        );
+
+        assert_eq!(
+            parse_launch_args(r#"--title="Hello \"World\"" --path="C:\Dir\\""#),
+            vec![r#"--title=Hello "World""#, r"--path=C:\Dir\"]
+        );
+
+        assert_eq!(
+            parse_launch_args("--a\n--b\r\n--c=1"),
+            vec!["--a", "--b", "--c=1"]
+        );
+    }
+
+    #[test]
+    fn test_legacy_settings_deserialize_defaults_launch_args() {
+        let legacy_json = r#"{
+            "language": "zh-CN",
+            "theme": "system",
+            "autostart": false,
+            "proxy": {
+                "scheme": "http",
+                "host": "127.0.0.1",
+                "port": 7890,
+                "no_proxy": "localhost"
+            },
+            "targets": {
+                "chatgpt": {
+                    "exe_path": "C:\\ChatGPT.exe",
+                    "proxy_enabled": true
+                }
+            },
+            "custom_apps": [
+                {
+                    "id": "custom-1",
+                    "name": "Cursor",
+                    "name_en": "Cursor",
+                    "builtin": false,
+                    "exe_path": "C:\\Cursor.exe",
+                    "proxy_enabled": true,
+                    "probe_urls": [],
+                    "child_process_patterns": [],
+                    "sidecar_cmdline_regex": "",
+                    "warn_unsaved_on_kill": false
+                }
+            ]
+        }"#;
+
+        let parsed: crate::core::models::AppSettings =
+            serde_json::from_str(legacy_json).expect("legacy settings should deserialize");
+        assert_eq!(parsed.targets["chatgpt"].launch_args, None);
+        assert_eq!(parsed.custom_apps[0].launch_args, None);
+    }
+
+    #[test]
+    fn test_format_and_effective_launch_args() {
+        let args = vec![
+            "--proxy-server=http://127.0.0.1:7890".to_string(),
+            r"--user-data-dir=C:\Users\My Name\Data".to_string(),
+            r#"--title=Hello "World""#.to_string(),
+            "--disable-quic".to_string(),
+        ];
+        let formatted = format_launch_args(&args);
+        assert_eq!(parse_launch_args(&formatted), args);
+
+        let proxy = ProxyConfig::default();
+        let mut spec = crate::core::presets::builtin_presets()
+            .into_iter()
+            .find(|s| s.id == "chatgpt")
+            .expect("chatgpt preset");
+
+        let default_args = resolve_effective_launch_args(&spec, &proxy);
+        assert!(default_args.iter().any(|a| a.starts_with("--proxy-server=")));
+        assert!(default_args.iter().any(|a| a == "--disable-quic"));
+
+        // Custom override replaces default args completely
+        spec.launch_args = Some("--proxy-server=http://127.0.0.1:8888 --disable-gpu".into());
+        assert_eq!(
+            resolve_effective_launch_args(&spec, &proxy),
+            vec!["--proxy-server=http://127.0.0.1:8888", "--disable-gpu"]
+        );
+
+        // Explicit empty override launches with no CLI args
+        spec.launch_args = Some(String::new());
+        assert!(resolve_effective_launch_args(&spec, &proxy).is_empty());
+    }
+
+    #[test]
+    fn test_determine_run_status_with_custom_launch_args() {
+        let proxy = ProxyConfig::default();
+        let mut spec = crate::core::presets::builtin_presets()
+            .into_iter()
+            .find(|s| s.id == "chatgpt")
+            .expect("chatgpt preset");
+
+        // Default proxied mode
+        assert_eq!(
+            determine_run_status(&spec, &proxy, Some("http://127.0.0.1:7890")),
+            RunStatus::RunningProxied
+        );
+        assert_eq!(
+            determine_run_status(&spec, &proxy, None),
+            RunStatus::RunningUnproxied
+        );
+
+        // Custom proxy port in launch_args matches actual process arg
+        spec.launch_args = Some("--proxy-server=http://127.0.0.1:8888 --disable-quic".into());
+        assert_eq!(
+            determine_run_status(&spec, &proxy, Some("http://127.0.0.1:8888")),
+            RunStatus::RunningProxied
+        );
+        assert_eq!(
+            determine_run_status(
+                &spec,
+                &proxy,
+                Some("http=127.0.0.1:8888;https=127.0.0.1:8888")
+            ),
+            RunStatus::RunningProxied
+        );
+        assert_eq!(
+            determine_run_status(&spec, &proxy, Some("http://127.0.0.1:7890")),
+            RunStatus::RestartNeeded
+        );
+
+        // Prefix port must not falsely match (789 vs 7890)
+        spec.launch_args = Some("--proxy-server=http://127.0.0.1:789".into());
+        assert_eq!(
+            determine_run_status(&spec, &proxy, Some("http://127.0.0.1:7890")),
+            RunStatus::RestartNeeded
+        );
+
+        // User removed --proxy-server while keeping proxy_enabled = true
+        spec.launch_args = Some("--disable-gpu".into());
+        assert_eq!(
+            determine_run_status(&spec, &proxy, None),
+            RunStatus::RunningProxied
+        );
+        assert_eq!(
+            determine_run_status(&spec, &proxy, Some("http://127.0.0.1:7890")),
+            RunStatus::RestartNeeded
+        );
+
+        // Direct mode with no proxy arg
+        spec.proxy_enabled = false;
+        spec.launch_args = None;
+        assert_eq!(
+            determine_run_status(&spec, &proxy, None),
+            RunStatus::RunningDirect
+        );
+        assert_eq!(
+            determine_run_status(&spec, &proxy, Some("http://127.0.0.1:7890")),
+            RunStatus::RestartNeeded
+        );
     }
 }

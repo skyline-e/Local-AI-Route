@@ -17,6 +17,7 @@ export interface ProxyConfig {
 export interface TargetOverride {
   exe_path: string;
   proxy_enabled: boolean;
+  launch_args?: string | null;
 }
 
 export interface TargetAppSpec {
@@ -26,6 +27,7 @@ export interface TargetAppSpec {
   builtin: boolean;
   exe_path: string;
   proxy_enabled: boolean;
+  launch_args?: string | null;
   probe_urls: string[];
   child_process_patterns: string[];
   sidecar_cmdline_regex: string;

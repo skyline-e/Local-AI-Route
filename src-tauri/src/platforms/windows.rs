@@ -975,17 +975,7 @@ pub fn activate_msix_application(app_id: &str, exe_path: &str, args: &[String]) 
     let entry_id = manifest_app_id.unwrap_or_else(|| "App".to_string());
     let aumid = format!("{}!{}", pkg_family_name, entry_id);
 
-    let joined_args = args
-        .iter()
-        .map(|a| {
-            if a.chars().any(char::is_whitespace) && !a.starts_with('"') {
-                format!("\"{}\"", a)
-            } else {
-                a.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let joined_args = crate::core::controller::format_launch_args(args);
 
     #[repr(C)]
     struct IApplicationActivationManagerVtbl {
@@ -1118,17 +1108,7 @@ pub fn shell_execute_application(
     const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
     const SW_SHOWNORMAL: i32 = 1;
 
-    let joined_args = args
-        .iter()
-        .map(|a| {
-            if a.chars().any(char::is_whitespace) && !a.starts_with('"') {
-                format!("\"{}\"", a)
-            } else {
-                a.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let joined_args = crate::core::controller::format_launch_args(args);
 
     let file_h = HSTRING::from(exe_path);
     let params_h = HSTRING::from(&joined_args);

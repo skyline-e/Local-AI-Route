@@ -1,8 +1,8 @@
 use crate::core::controller::{
-    collect_target_identities_for_force_kill, ensure_stopped_before_relaunch, force_stop_target,
-    graceful_stop_pids, inspect_app_state, is_executable_present, launch_target,
-    refresh_processes_for_inspection, should_heal_builtin_path, snapshot_process_identities,
-    sync_gemini_profile_proxy,
+    build_default_launch_args, collect_target_identities_for_force_kill,
+    ensure_stopped_before_relaunch, force_stop_target, format_launch_args, graceful_stop_pids,
+    inspect_app_state, is_executable_present, launch_target, refresh_processes_for_inspection,
+    should_heal_builtin_path, snapshot_process_identities, sync_gemini_profile_proxy,
 };
 use crate::core::diagnostics::run_diagnostics as run_diag_internal;
 use crate::core::models::{AppRuntimeState, AppSettings, DiagReport, RunStatus, TargetAppSpec, TargetOverride};
@@ -77,6 +77,19 @@ pub fn get_settings(app: tauri::AppHandle, state: State<'_, AppState>) -> AppSet
 pub fn get_effective_targets(state: State<'_, AppState>) -> Vec<TargetAppSpec> {
     let settings = safe_lock(&state.settings);
     get_effective_targets_internal(&settings)
+}
+
+#[tauri::command]
+pub fn get_default_launch_args(state: State<'_, AppState>) -> std::collections::HashMap<String, String> {
+    let settings = safe_lock(&state.settings);
+    let targets = get_effective_targets_internal(&settings);
+    targets
+        .into_iter()
+        .map(|target| {
+            let formatted = format_launch_args(&build_default_launch_args(&target, &settings.proxy));
+            (target.id, formatted)
+        })
+        .collect()
 }
 
 #[tauri::command]

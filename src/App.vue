@@ -79,6 +79,9 @@ const settings = ref<AppSettings>({
 });
 
 const effectiveTargets = ref<TargetAppSpec[]>([]);
+const defaultLaunchArgs = ref<Record<string, string>>({});
+const launchArgsDraft = ref<string>("");
+let pendingLaunchArgsSave: Promise<void> | null = null;
 const appStatuses = ref<Record<string, AppRuntimeState>>({});
 const launchingIds = ref<Record<string, boolean>>({});
 const stoppingIds = ref<Record<string, "stop" | "force" | undefined>>({});
@@ -96,6 +99,68 @@ const allTargets = computed<TargetAppSpec[]>(() => effectiveTargets.value);
 const currentTarget = computed<TargetAppSpec | undefined>(() => {
   return allTargets.value.find((t) => t.id === activeNavId.value);
 });
+
+const isLaunchArgsCustom = computed<boolean>(() => {
+  return currentTarget.value?.launch_args !== null && currentTarget.value?.launch_args !== undefined;
+});
+
+const currentEffectiveLaunchArgs = computed<string>(() => {
+  const target = currentTarget.value;
+  if (!target) return "";
+  if (target.launch_args !== null && target.launch_args !== undefined) {
+    return target.launch_args;
+  }
+  return defaultLaunchArgs.value[target.id] ?? "";
+});
+
+const hasLaunchArgsDraftChanges = computed<boolean>(() => {
+  return launchArgsDraft.value.trim() !== currentEffectiveLaunchArgs.value.trim();
+});
+
+function hasUnclosedQuotes(raw: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        let slashes = 1;
+        while (i + 1 < raw.length && raw[i + 1] === "\\") {
+          i++;
+          slashes++;
+        }
+        if (i + 1 < raw.length && raw[i + 1] === '"' && slashes % 2 === 1) {
+          i++;
+        }
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    }
+  }
+  return inSingle || inDouble;
+}
+
+const launchArgsHasUnclosedQuote = computed<boolean>(() => {
+  return hasUnclosedQuotes(launchArgsDraft.value);
+});
+
+watch(
+  () => [currentTarget.value?.id, currentEffectiveLaunchArgs.value],
+  () => {
+    launchArgsDraft.value = currentEffectiveLaunchArgs.value;
+  },
+  { immediate: true }
+);
 
 function selectNav(id: string) {
   activeNavId.value = id;
@@ -161,6 +226,7 @@ const customAppForm = ref({
   name_en: "",
   exe_path: "",
   probe_url: "",
+  launch_args: "",
   warn_unsaved: false,
 });
 
@@ -183,8 +249,12 @@ function applyTheme(theme: "system" | "light" | "dark") {
 
 async function refreshTargets() {
   try {
-    const list = await invoke<TargetAppSpec[]>("get_effective_targets");
+    const [list, defaultsMap] = await Promise.all([
+      invoke<TargetAppSpec[]>("get_effective_targets"),
+      invoke<Record<string, string>>("get_default_launch_args"),
+    ]);
     effectiveTargets.value = list;
+    defaultLaunchArgs.value = defaultsMap;
     if (activeNavId.value !== "global-proxy" && !list.some((t) => t.id === activeNavId.value)) {
       if (list.length > 0) {
         selectNav(list[0].id);
@@ -241,7 +311,7 @@ async function refreshStatuses() {
   }
 }
 
-async function saveCurrentSettings() {
+async function saveCurrentSettings(): Promise<boolean> {
   try {
     settings.value.language = currentLang.value;
     await invoke("save_settings", { newSettings: settings.value });
@@ -251,8 +321,10 @@ async function saveCurrentSettings() {
     }, 2500);
     await refreshTargets();
     await refreshStatuses();
+    return true;
   } catch (err) {
     showToast(`Save error: ${err}`, "error");
+    return false;
   }
 }
 
@@ -278,7 +350,11 @@ async function toggleProxyMode(target: TargetAppSpec) {
   const nextVal = !target.proxy_enabled;
   if (target.builtin) {
     if (!settings.value.targets[target.id]) {
-      settings.value.targets[target.id] = { exe_path: target.exe_path, proxy_enabled: nextVal };
+      settings.value.targets[target.id] = {
+        exe_path: target.exe_path,
+        proxy_enabled: nextVal,
+        launch_args: target.launch_args ?? null,
+      };
     } else {
       settings.value.targets[target.id].proxy_enabled = nextVal;
     }
@@ -295,7 +371,11 @@ async function toggleProxyMode(target: TargetAppSpec) {
 async function onTargetExeChange(target: TargetAppSpec) {
   if (target.builtin) {
     if (!settings.value.targets[target.id]) {
-      settings.value.targets[target.id] = { exe_path: target.exe_path, proxy_enabled: target.proxy_enabled };
+      settings.value.targets[target.id] = {
+        exe_path: target.exe_path,
+        proxy_enabled: target.proxy_enabled,
+        launch_args: target.launch_args ?? null,
+      };
     } else {
       settings.value.targets[target.id].exe_path = target.exe_path;
     }
@@ -311,12 +391,87 @@ async function onTargetExeChange(target: TargetAppSpec) {
   }
 }
 
+async function saveTargetLaunchArgs(target: TargetAppSpec) {
+  const trimmedDraft = launchArgsDraft.value.trim();
+  const trimmedDefault = (defaultLaunchArgs.value[target.id] ?? "").trim();
+  const nextVal: string | null = trimmedDraft === trimmedDefault ? null : trimmedDraft;
+  const prevVal: string | null = target.launch_args ?? null;
+
+  if (nextVal === prevVal) {
+    launchArgsDraft.value = currentEffectiveLaunchArgs.value;
+    return;
+  }
+
+  const task = (async () => {
+    if (target.builtin) {
+      if (!settings.value.targets[target.id]) {
+        settings.value.targets[target.id] = {
+          exe_path: target.exe_path,
+          proxy_enabled: target.proxy_enabled,
+          launch_args: nextVal,
+        };
+      } else {
+        settings.value.targets[target.id].launch_args = nextVal;
+      }
+    } else {
+      const custom = settings.value.custom_apps.find((a) => a.id === target.id);
+      if (custom) {
+        custom.launch_args = nextVal;
+      }
+    }
+    const ok = await saveCurrentSettings();
+    if (!ok) return;
+    if (nextVal !== null && hasUnclosedQuotes(nextVal)) {
+      showToast(t("launch_args_unclosed_quote_warn"), "warn", 4000);
+    } else {
+      showToast(t("config_saved"), "success", 2000);
+    }
+  })();
+
+  pendingLaunchArgsSave = task;
+  try {
+    await task;
+  } finally {
+    if (pendingLaunchArgsSave === task) {
+      pendingLaunchArgsSave = null;
+    }
+  }
+}
+
+async function resetTargetLaunchArgs(target: TargetAppSpec) {
+  if (target.launch_args === null || target.launch_args === undefined) return;
+  const task = (async () => {
+    if (target.builtin) {
+      if (settings.value.targets[target.id]) {
+        settings.value.targets[target.id].launch_args = null;
+      }
+    } else {
+      const custom = settings.value.custom_apps.find((a) => a.id === target.id);
+      if (custom) {
+        custom.launch_args = null;
+      }
+    }
+    const ok = await saveCurrentSettings();
+    if (!ok) return;
+    showToast(t("toast_launch_args_reset"), "success", 2000);
+  })();
+
+  pendingLaunchArgsSave = task;
+  try {
+    await task;
+  } finally {
+    if (pendingLaunchArgsSave === task) {
+      pendingLaunchArgsSave = null;
+    }
+  }
+}
+
 async function handleAutoDetect(appId: string) {
   try {
     const detected = await invoke<string | null>("auto_detect_target", { appId });
     if (detected) {
       if (!settings.value.targets[appId]) {
-        settings.value.targets[appId] = { exe_path: detected, proxy_enabled: true };
+        settings.value.targets[appId] = { exe_path: detected, proxy_enabled: true, launch_args: null };
       } else {
         settings.value.targets[appId].exe_path = detected;
       }
@@ -348,6 +503,12 @@ async function executeLaunch(target: TargetAppSpec, forceRestart?: boolean) {
   if (launchingIds.value[target.id] || stoppingIds.value[target.id]) return;
   launchingIds.value[target.id] = true;
   try {
+    if (pendingLaunchArgsSave) {
+      await pendingLaunchArgsSave;
+    }
+    if (currentTarget.value?.id === target.id && hasLaunchArgsDraftChanges.value) {
+      await saveTargetLaunchArgs(target);
+    }
     confirmStopModal.value = { open: false, target: null, mode: "stop" };
     await invoke("launch_app", { appId: target.id, forceRestart });
     await refreshTargets();
@@ -425,6 +586,7 @@ function handleAddCustomApp() {
   const id = "custom-" + Date.now();
   const probeUrl = customAppForm.value.probe_url.trim();
   const probeUrls = probeUrl ? [probeUrl] : ["https://www.gstatic.com/generate_204"];
+  const customArgs = customAppForm.value.launch_args.trim();
   const newApp: TargetAppSpec = {
     id,
     name: customAppForm.value.name.trim(),
@@ -432,6 +594,7 @@ function handleAddCustomApp() {
     builtin: false,
     exe_path: customAppForm.value.exe_path.trim(),
     proxy_enabled: true,
+    launch_args: customArgs ? customArgs : null,
     probe_urls: probeUrls,
     child_process_patterns: [],
     sidecar_cmdline_regex: "",
@@ -441,7 +604,7 @@ function handleAddCustomApp() {
   saveCurrentSettings();
   addModalOpen.value = false;
   selectNav(id);
-  customAppForm.value = { id: "", name: "", name_en: "", exe_path: "", probe_url: "", warn_unsaved: false };
+  customAppForm.value = { id: "", name: "", name_en: "", exe_path: "", probe_url: "", launch_args: "", warn_unsaved: false };
 }
 
 function handlePromptRemoveCustomApp(target: TargetAppSpec) {
@@ -1146,7 +1309,7 @@ onUnmounted(() => {
         <div>
           <h1 class="text-base font-bold tracking-tight text-slate-900 dark:text-white flex items-center gap-2">
             {{ t("app_title") }}
-            <span class="text-[10px] px-2 py-0.5 rounded-full bg-sky-100 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300 font-mono">v0.3.1</span>
+            <span class="text-[10px] px-2 py-0.5 rounded-full bg-sky-100 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300 font-mono">v0.3.2</span>
           </h1>
           <p class="text-[11px] text-slate-500 dark:text-slate-400 leading-tight">{{ t("app_subtitle") }}</p>
         </div>
@@ -1618,6 +1781,66 @@ onUnmounted(() => {
               <span>{{ t("probe_endpoint") }}:</span>
               <span class="font-mono text-slate-500 dark:text-slate-400">{{ currentTarget.probe_urls[0] }}</span>
             </div>
+          </div>
+
+          <!-- Card: 启动参数 (Launch Arguments) -->
+          <div class="p-4 rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/50 dark:bg-slate-900/30 space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-200">
+                <Terminal class="w-4 h-4 text-emerald-500" />
+                <span>{{ t("section_launch_args") }}</span>
+                <span
+                  :class="[
+                    'text-[10px] font-medium px-1.5 py-0.5 rounded border',
+                    isLaunchArgsCustom
+                      ? 'bg-amber-100/80 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-300/80 dark:border-amber-800'
+                      : 'bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-300/60 dark:border-slate-700',
+                  ]"
+                >
+                  {{ isLaunchArgsCustom ? t("launch_args_custom_badge") : t("launch_args_default_badge") }}
+                </span>
+              </div>
+
+              <div class="flex items-center gap-1.5">
+                <button
+                  v-if="hasLaunchArgsDraftChanges"
+                  @mousedown.prevent
+                  @click="saveTargetLaunchArgs(currentTarget)"
+                  class="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-sky-600 hover:bg-sky-700 text-white flex items-center gap-1 transition shadow-xs"
+                >
+                  <Check class="w-3 h-3" /> {{ t("btn_apply_launch_args") }}
+                </button>
+                <button
+                  v-if="isLaunchArgsCustom"
+                  @mousedown.prevent
+                  @click="resetTargetLaunchArgs(currentTarget)"
+                  class="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 flex items-center gap-1 transition shadow-xs"
+                >
+                  <RotateCw class="w-3 h-3" /> {{ t("btn_reset_default") }}
+                </button>
+              </div>
+            </div>
+
+            <textarea
+              v-model="launchArgsDraft"
+              rows="3"
+              spellcheck="false"
+              :placeholder="t('launch_args_placeholder')"
+              class="w-full text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/60 p-2.5 focus:ring-2 focus:ring-sky-500 outline-none text-slate-700 dark:text-slate-200 resize-y leading-relaxed"
+              @blur="saveTargetLaunchArgs(currentTarget)"
+            ></textarea>
+
+            <p
+              v-if="launchArgsHasUnclosedQuote"
+              class="text-[11px] text-amber-600 dark:text-amber-400 flex items-center gap-1.5"
+            >
+              <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
+              <span>{{ t("launch_args_unclosed_quote_warn") }}</span>
+            </p>
+
+            <p class="text-[11px] text-slate-400 dark:text-slate-500 leading-relaxed">
+              {{ isLaunchArgsCustom ? t("launch_args_desc_custom") : t("launch_args_desc_default") }}
+            </p>
           </div>
 
           <!-- Card: 解除地区限制 -->
@@ -2241,6 +2464,16 @@ onUnmounted(() => {
               v-model="customAppForm.probe_url"
               type="text"
               :placeholder="t('app_probe_placeholder')"
+              class="w-full text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 p-2 focus:ring-2 focus:ring-sky-500 outline-none"
+            />
+          </div>
+
+          <div>
+            <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">{{ t("app_launch_args") }}</label>
+            <input
+              v-model="customAppForm.launch_args"
+              type="text"
+              :placeholder="t('launch_args_placeholder')"
               class="w-full text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 p-2 focus:ring-2 focus:ring-sky-500 outline-none"
             />
           </div>

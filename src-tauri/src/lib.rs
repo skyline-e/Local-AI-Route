@@ -123,6 +123,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::get_effective_targets,
+            commands::get_default_launch_args,
             commands::save_settings,
             commands::scan_proxy_ports,
             commands::auto_detect_target,
