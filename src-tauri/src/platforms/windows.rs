@@ -157,6 +157,25 @@ fn discover_target_executable_raw(app_id: &str) -> Option<String> {
             if let Some(found) = find_latest_appx_exe(&["openai.chatgpt", "openai.codex"], "ChatGPT.exe") {
                 return Some(found);
             }
+
+            // 5. Fallback to Codex Desktop executables (matching codex-account-switcher)
+            if let Some(found) = find_latest_appx_exe(&["openai.codex"], "Codex.exe") {
+                if let Some(alias) = resolve_msix_execution_alias(&found) {
+                    return Some(alias);
+                }
+                return Some(found);
+            }
+            if !local_app_data.is_empty() {
+                for rel in &[
+                    Path::new("Programs").join("Codex").join("Codex.exe"),
+                    Path::new("OpenAI").join("Codex").join("Codex.exe"),
+                ] {
+                    let c = Path::new(&local_app_data).join(rel);
+                    if c.is_file() {
+                        return Some(c.to_string_lossy().to_string());
+                    }
+                }
+            }
         }
         "claude" => {
             // 1. Check Appx / MSIX Repository in HKCU and resolve to launchable Store Execution Alias

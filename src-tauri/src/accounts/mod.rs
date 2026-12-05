@@ -132,10 +132,111 @@ pub fn build_http_client(proxy: Option<&ProxyConfig>, timeout_secs: u64) -> reqw
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
+fn sync_chatgpt_active_flags_for_live_auth(
+    accounts: &mut [AccountProfile],
+    live_auth_opt: Option<&str>,
+) -> (Option<usize>, bool) {
+    let Some(live_auth) = live_auth_opt else {
+        return (None, false);
+    };
+    let live_id = chatgpt::parse_identity_from_auth(live_auth);
+    if !live_id.has_tokens {
+        return (None, false);
+    }
+    let Some(matched_idx) = accounts
+        .iter()
+        .position(|a| chatgpt::is_matching_account(a, &live_id))
+    else {
+        // Live ~/.codex/auth.json belongs to a different, unregistered ChatGPT login:
+        // clear stale `is_active` flags so UI doesn't misrepresent the active client login.
+        let mut cleared_any = false;
+        for a in accounts.iter_mut() {
+            if a.is_active {
+                a.is_active = false;
+                cleared_any = true;
+            }
+        }
+        return (None, cleared_any);
+    };
+
+    let mut changed = false;
+    let matched_id = accounts[matched_idx].id.clone();
+    for a in accounts.iter_mut() {
+        let should_be_active = a.id == matched_id;
+        if a.is_active != should_be_active {
+            a.is_active = should_be_active;
+            changed = true;
+        }
+    }
+    if accounts[matched_idx].email.is_none() && live_id.email.is_some() {
+        accounts[matched_idx].email = live_id.email.clone();
+        changed = true;
+    }
+    if live_id.account_id.is_some() && accounts[matched_idx].account_id != live_id.account_id {
+        accounts[matched_idx].account_id = live_id.account_id.clone();
+        changed = true;
+    }
+    (Some(matched_idx), changed)
+}
+
+fn sync_chatgpt_active_account_from_live(accounts: &mut [AccountProfile]) -> bool {
+    let live_auth_opt = chatgpt::read_current_auth_json().ok();
+    let (matched_idx, changed) =
+        sync_chatgpt_active_flags_for_live_auth(accounts, live_auth_opt.as_deref());
+    if let (Some(idx), Some(live_auth)) = (matched_idx, live_auth_opt.as_deref()) {
+        let matched_id = &accounts[idx].id;
+        let stored_differs = storage::read_account_data("chatgpt", matched_id, "auth.json")
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| s != live_auth)
+            .unwrap_or(true);
+        if stored_differs {
+            let _ = storage::save_account_data(
+                "chatgpt",
+                matched_id,
+                "auth.json",
+                live_auth.as_bytes(),
+            );
+        }
+    }
+    changed
+}
+
+fn sync_chatgpt_live_to_storage_if_matching(account: &AccountProfile) -> bool {
+    if !account.is_active {
+        return false;
+    }
+    let Ok(live_auth) = chatgpt::read_current_auth_json() else {
+        return false;
+    };
+    let live_id = chatgpt::parse_identity_from_auth(&live_auth);
+    if !chatgpt::is_matching_account(account, &live_id) {
+        return false;
+    }
+    let _ = storage::save_account_data("chatgpt", &account.id, "auth.json", live_auth.as_bytes());
+    true
+}
+
+fn write_chatgpt_live_if_matching(account: &AccountProfile, auth_json: &str) {
+    if !account.is_active {
+        return;
+    }
+    if let Ok(live_auth) = chatgpt::read_current_auth_json() {
+        let live_id = chatgpt::parse_identity_from_auth(&live_auth);
+        if chatgpt::is_matching_account(account, &live_id) {
+            let _ = chatgpt::write_auth_json(auth_json);
+        }
+    }
+}
+
 pub fn list_accounts(app_id: &str) -> Result<Vec<AccountProfile>, String> {
     let provider = normalize_provider(app_id)
         .ok_or_else(|| format!("Provider for app '{}' does not support multi-account", app_id))?;
-    storage::load_accounts(provider)
+    let mut accounts = storage::load_accounts(provider)?;
+    if provider == "chatgpt" && sync_chatgpt_active_account_from_live(&mut accounts) {
+        let _ = storage::save_accounts(provider, &accounts);
+    }
+    Ok(accounts)
 }
 
 pub async fn import_current_account(
@@ -252,44 +353,113 @@ pub async fn import_current_account(
             Ok(profile)
         }
         "chatgpt" => {
-            let auth_json = chatgpt::read_current_auth_json()?;
-            let identity = chatgpt::parse_identity_from_auth(&auth_json);
-            let display_name = custom_name.unwrap_or_else(|| {
-                if let Some(ref em) = identity.email {
-                    em.split('@').next().unwrap_or("ChatGPT Account").to_string()
-                } else {
-                    "ChatGPT Account".into()
-                }
-            });
-
-            if let Some(ref em) = identity.email {
-                if let Some(pos) = existing.iter().position(|a| a.email.as_deref() == Some(em)) {
-                    let existing_id = existing[pos].id.clone();
-                    storage::save_account_data(provider, &existing_id, "auth.json", auth_json.as_bytes())?;
-                    for a in &mut existing {
-                        a.is_active = a.id == existing_id;
-                    }
-                    existing[pos].last_used_at = Some(now_str.clone());
-                    let _ = storage::save_accounts(provider, &existing);
-                    return Ok(existing[pos].clone());
-                }
+            let raw_auth = chatgpt::read_current_auth_json()?;
+            let mut auth_json = chatgpt::normalize_auth_json_input(&raw_auth)
+                .map(|n| n.auth_json)
+                .unwrap_or(raw_auth);
+            let mut identity = chatgpt::parse_identity_from_auth(&auth_json);
+            if !identity.has_tokens {
+                return Err("当前 ~/.codex/auth.json 不包含有效的 ChatGPT OAuth 凭据（缺少 tokens）".into());
             }
 
-            storage::save_account_data(provider, &account_id, "auth.json", auth_json.as_bytes())?;
+            let existing_pos = existing
+                .iter()
+                .position(|a| chatgpt::is_matching_account(a, &identity))
+                .or_else(|| {
+                    if existing.len() == 1 && existing[0].email.is_none() && existing[0].account_id.is_none() {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                });
 
-            let quota = chatgpt::query_quota(&auth_json, &account_id, proxy).await.ok();
+            let target_id = if let Some(pos) = existing_pos {
+                existing[pos].id.clone()
+            } else {
+                account_id.clone()
+            };
+
+            let prev_auth = auth_json.clone();
+            storage::save_account_data(provider, &target_id, "auth.json", auth_json.as_bytes())?;
+
+            let prev_quota = existing_pos.and_then(|p| existing[p].quota.clone());
+            let quota = chatgpt::query_quota_with_previous(
+                &mut auth_json,
+                &target_id,
+                proxy,
+                prev_quota.as_ref(),
+            )
+            .await
+            .ok();
+
+            if auth_json != prev_auth {
+                let _ = storage::save_account_data(provider, &target_id, "auth.json", auth_json.as_bytes());
+                let _ = chatgpt::write_auth_json(&auth_json);
+                identity = chatgpt::parse_identity_from_auth(&auth_json);
+            }
+
+            let custom_clean = custom_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let derived_name = identity
+                .email
+                .as_ref()
+                .and_then(|em| em.split('@').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ChatGPT Account")
+                .to_string();
+
+            if let Some(pos) = existing_pos {
+                for a in &mut existing {
+                    a.is_active = a.id == target_id;
+                }
+                existing[pos].last_used_at = Some(now_str.clone());
+                if let Some(custom) = custom_clean {
+                    existing[pos].name = custom;
+                } else if existing[pos].name.is_empty() || existing[pos].name == "ChatGPT Account" {
+                    existing[pos].name = derived_name;
+                }
+                if identity.email.is_some() {
+                    existing[pos].email = identity.email.clone();
+                }
+                if identity.account_id.is_some() {
+                    existing[pos].account_id = identity.account_id.clone();
+                }
+                if let Some(ref q) = quota {
+                    if q.plan_type.is_some() {
+                        existing[pos].plan_type = q.plan_type.clone();
+                    }
+                    existing[pos].quota = Some(q.clone());
+                } else if identity.plan_type.is_some() && existing[pos].plan_type.is_none() {
+                    existing[pos].plan_type = identity
+                        .plan_type
+                        .as_deref()
+                        .and_then(chatgpt::format_plan_label);
+                }
+                let _ = storage::save_accounts(provider, &existing);
+                return Ok(existing[pos].clone());
+            }
 
             for a in &mut existing {
                 a.is_active = false;
             }
 
+            let display_name = custom_clean.unwrap_or(derived_name);
             let profile = AccountProfile {
-                id: account_id.clone(),
+                id: target_id,
                 provider: provider.into(),
                 name: display_name,
                 email: identity.email.clone(),
-                account_id: identity.account_id.clone().or(identity.email.clone()),
-                plan_type: quota.as_ref().and_then(|q| q.plan_type.clone()).or_else(|| identity.plan_type.clone()),
+                account_id: identity.account_id.clone(),
+                plan_type: quota
+                    .as_ref()
+                    .and_then(|q| q.plan_type.clone())
+                    .or_else(|| {
+                        identity
+                            .plan_type
+                            .as_deref()
+                            .and_then(chatgpt::format_plan_label)
+                    }),
                 created_at: now_str.clone(),
                 last_used_at: Some(now_str),
                 is_active: true,
@@ -567,37 +737,137 @@ pub async fn add_account_manual(
             Ok(profile)
         }
         "chatgpt" => {
-            // Support both auth.json and raw JWT / access token string
-            let val_result: Result<serde_json::Value, _> = serde_json::from_str(raw_trimmed);
-            let val = match val_result {
-                Ok(v) => v,
-                Err(_) if !raw_trimmed.starts_with('{') => {
-                    serde_json::json!({
-                        "tokens": {
-                            "access_token": raw_trimmed,
-                            "id_token": raw_trimmed
-                        }
-                    })
-                }
-                Err(e) => return Err(format!("Invalid JSON format for ChatGPT auth.json: {}", e)),
+            let normalized = chatgpt::normalize_auth_json_input(raw_trimmed)?;
+            let mut auth_json = normalized.auth_json;
+            if normalized.needs_refresh_only {
+                chatgpt::refresh_auth_tokens(&mut auth_json, proxy).await?;
+            }
+
+            let mut identity = chatgpt::parse_identity_from_auth(&auth_json);
+            let existing_pos = existing
+                .iter()
+                .position(|a| chatgpt::is_matching_account(a, &identity));
+
+            let target_id = if let Some(pos) = existing_pos {
+                existing[pos].id.clone()
+            } else {
+                account_id.clone()
             };
 
-            let serialized = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
-            let identity = chatgpt::parse_identity_from_auth(&serialized);
+            let prev_auth = auth_json.clone();
+            storage::save_account_data(provider, &target_id, "auth.json", auth_json.as_bytes())?;
 
-            storage::save_account_data(provider, &account_id, "auth.json", serialized.as_bytes())?;
-            let quota = chatgpt::query_quota(&serialized, &account_id, proxy).await.ok();
+            let prev_quota = existing_pos.and_then(|p| existing[p].quota.clone());
+            let quota = chatgpt::query_quota_with_previous(
+                &mut auth_json,
+                &target_id,
+                proxy,
+                prev_quota.as_ref(),
+            )
+            .await
+            .ok();
 
+            if auth_json != prev_auth {
+                let _ = storage::save_account_data(provider, &target_id, "auth.json", auth_json.as_bytes());
+                identity = chatgpt::parse_identity_from_auth(&auth_json);
+            }
+
+            let custom_clean = {
+                let t = name.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            };
+            let derived_name = identity
+                .email
+                .as_ref()
+                .and_then(|em| em.split('@').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ChatGPT Account")
+                .to_string();
+
+            if let Some(pos) = existing_pos {
+                if let Some(custom) = custom_clean {
+                    existing[pos].name = custom;
+                } else if existing[pos].name.is_empty() || existing[pos].name == "ChatGPT Account" {
+                    existing[pos].name = derived_name;
+                }
+                if identity.email.is_some() {
+                    existing[pos].email = identity.email.clone();
+                }
+                if identity.account_id.is_some() {
+                    existing[pos].account_id = identity.account_id.clone();
+                }
+                if let Some(ref q) = quota {
+                    if q.plan_type.is_some() {
+                        existing[pos].plan_type = q.plan_type.clone();
+                    }
+                    existing[pos].quota = Some(q.clone());
+                } else if identity.plan_type.is_some() && existing[pos].plan_type.is_none() {
+                    existing[pos].plan_type = identity
+                        .plan_type
+                        .as_deref()
+                        .and_then(chatgpt::format_plan_label);
+                }
+                write_chatgpt_live_if_matching(&existing[pos], &auth_json);
+                storage::save_accounts(provider, &existing)?;
+                return Ok(existing[pos].clone());
+            }
+
+            let live_identity_opt = chatgpt::read_current_auth_json()
+                .ok()
+                .map(|s| chatgpt::parse_identity_from_auth(&s))
+                .filter(|id| id.has_tokens);
+            let live_has_valid_tokens = live_identity_opt.is_some();
+            let live_matches_new = live_identity_opt
+                .as_ref()
+                .map(|live_id| {
+                    let temp_profile = AccountProfile {
+                        id: target_id.clone(),
+                        provider: provider.into(),
+                        name: String::new(),
+                        email: identity.email.clone(),
+                        account_id: identity.account_id.clone(),
+                        plan_type: None,
+                        created_at: String::new(),
+                        last_used_at: None,
+                        is_active: false,
+                        quota: None,
+                    };
+                    chatgpt::is_matching_account(&temp_profile, live_id)
+                })
+                .unwrap_or(false);
+
+            // Only mark as active if it matches the live ~/.codex/auth.json,
+            // or if it is the first account and no other valid live login exists.
+            let should_be_active = live_matches_new || (is_first && !live_has_valid_tokens);
+            if live_matches_new {
+                for a in &mut existing {
+                    a.is_active = false;
+                }
+            }
+
+            let display_name = custom_clean.unwrap_or(derived_name);
             let profile = AccountProfile {
-                id: account_id.clone(),
+                id: target_id,
                 provider: provider.into(),
-                name,
+                name: display_name,
                 email: identity.email.clone(),
-                account_id: identity.account_id.clone().or(identity.email.clone()),
-                plan_type: identity.plan_type.clone().or_else(|| quota.as_ref().and_then(|q| q.plan_type.clone())),
+                account_id: identity.account_id.clone(),
+                plan_type: quota
+                    .as_ref()
+                    .and_then(|q| q.plan_type.clone())
+                    .or_else(|| {
+                        identity
+                            .plan_type
+                            .as_deref()
+                            .and_then(chatgpt::format_plan_label)
+                    }),
                 created_at: now_str.clone(),
-                last_used_at: if is_first { Some(now_str) } else { None },
-                is_active: is_first,
+                last_used_at: if should_be_active { Some(now_str) } else { None },
+                is_active: should_be_active,
                 quota,
             };
 
@@ -719,10 +989,18 @@ pub async fn switch_account(
             antigravity::write_credential_payload(&payload)?;
         }
         "chatgpt" => {
-            // Save active auth to currently active account if one exists
-            if let Some(active_account) = accounts.iter().find(|a| a.is_active && a.id != account_id) {
-                if let Ok(active_auth) = chatgpt::read_current_auth_json() {
-                    let _ = storage::save_account_data(provider, &active_account.id, "auth.json", active_auth.as_bytes());
+            // Save live auth.json back ONLY to the profile it actually matches (matching SwitchService.swift)
+            let previous_live_auth = chatgpt::read_current_auth_json().ok();
+            if let Some(ref live_auth) = previous_live_auth {
+                let live_id = chatgpt::parse_identity_from_auth(live_auth);
+                if let Some(active_account) = accounts.iter().find(|a| a.is_active && a.id != account_id) {
+                    if chatgpt::is_matching_account(active_account, &live_id) {
+                        let _ = storage::save_account_data(provider, &active_account.id, "auth.json", live_auth.as_bytes());
+                    } else if let Some(matched_other) = accounts.iter().find(|a| a.id != account_id && chatgpt::is_matching_account(a, &live_id)) {
+                        let _ = storage::save_account_data(provider, &matched_other.id, "auth.json", live_auth.as_bytes());
+                    }
+                } else if let Some(matched_other) = accounts.iter().find(|a| a.id != account_id && chatgpt::is_matching_account(a, &live_id)) {
+                    let _ = storage::save_account_data(provider, &matched_other.id, "auth.json", live_auth.as_bytes());
                 }
             }
 
@@ -731,6 +1009,25 @@ pub async fn switch_account(
                 .map_err(|e| format!("Invalid utf-8 in saved auth.json: {}", e))?;
 
             chatgpt::write_auth_json(&target_auth)?;
+
+            // Verify newly installed active credential identity; rollback on mismatch
+            let target_profile = &accounts[target_idx];
+            if target_profile.account_id.is_some() || target_profile.email.is_some() {
+                let verification = chatgpt::read_current_auth_json()
+                    .map(|s| chatgpt::parse_identity_from_auth(&s));
+                let verified_ok = verification
+                    .as_ref()
+                    .map(|id| chatgpt::is_matching_account(target_profile, id))
+                    .unwrap_or(false);
+                if !verified_ok {
+                    if let Some(ref prev) = previous_live_auth {
+                        let _ = chatgpt::write_auth_json(prev);
+                    } else {
+                        let _ = std::fs::remove_file(chatgpt::get_active_auth_path());
+                    }
+                    return Err("切换后校验目标账号 auth.json 身份失败，已自动回滚原账号凭据。".into());
+                }
+            }
         }
         "claude" => {
             let claude_dir = claude::find_claude_data_dir()
@@ -891,6 +1188,136 @@ pub(crate) fn clear_active_account_flags(provider: &str) {
     }
 }
 
+struct SingleQuotaRefreshOutcome {
+    quota: AccountQuota,
+    discovered_email: Option<String>,
+    discovered_account_id: Option<String>,
+}
+
+async fn refresh_single_account_quota(
+    provider: &str,
+    account: &AccountProfile,
+    proxy: Option<&ProxyConfig>,
+) -> Result<SingleQuotaRefreshOutcome, String> {
+    let target_id = account.id.as_str();
+    match provider {
+        "antigravity" => {
+            let data = storage::read_account_data(provider, target_id, "credential.json")?;
+            let mut payload = String::from_utf8(data).map_err(|e| e.to_string())?;
+            let q = antigravity::query_quota_with_previous(
+                &mut payload,
+                target_id,
+                proxy,
+                account.quota.as_ref(),
+            )
+            .await?;
+            let _ = storage::save_account_data(provider, target_id, "credential.json", payload.as_bytes());
+            Ok(SingleQuotaRefreshOutcome {
+                discovered_email: q.email.clone(),
+                discovered_account_id: None,
+                quota: q,
+            })
+        }
+        "chatgpt" => {
+            let live_matches_target = sync_chatgpt_live_to_storage_if_matching(account);
+            let data = storage::read_account_data(provider, target_id, "auth.json")?;
+            let mut auth_json = String::from_utf8(data).map_err(|e| e.to_string())?;
+            let prev_auth = auth_json.clone();
+            let q = chatgpt::query_quota_with_previous(
+                &mut auth_json,
+                target_id,
+                proxy,
+                account.quota.as_ref(),
+            )
+            .await?;
+            if auth_json != prev_auth {
+                let _ = storage::save_account_data(provider, target_id, "auth.json", auth_json.as_bytes());
+                if live_matches_target {
+                    let _ = chatgpt::write_auth_json(&auth_json);
+                }
+            }
+            let identity = chatgpt::parse_identity_from_auth(&auth_json);
+            Ok(SingleQuotaRefreshOutcome {
+                discovered_email: identity.email.or_else(|| q.email.clone()),
+                discovered_account_id: identity.account_id,
+                quota: q,
+            })
+        }
+        "claude" => {
+            let claude_dir = claude::find_claude_data_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let data = storage::read_account_data(provider, target_id, "config_auth.json")?;
+            let auth_cfg = String::from_utf8(data).map_err(|e| e.to_string())?;
+            let q = claude::query_quota(&claude_dir, &auth_cfg, target_id, proxy).await?;
+            Ok(SingleQuotaRefreshOutcome {
+                discovered_email: q.email.clone(),
+                discovered_account_id: None,
+                quota: q,
+            })
+        }
+        "factory" => {
+            let mut live_matches_target = false;
+            if account.is_active {
+                if let Ok(live_bundle) = factory::read_live_auth_bundle() {
+                    let live_id = factory::parse_identity(&live_bundle.decrypted_json);
+                    if is_matching_factory_account(account, &live_id) {
+                        live_matches_target = true;
+                        let _ = factory::save_bundle_to_storage(provider, target_id, &live_bundle);
+                    }
+                }
+            }
+            let mut bundle = factory::load_bundle_from_storage(provider, target_id)?;
+            let prev_json = bundle.decrypted_json.clone();
+            let q = factory::query_quota(&mut bundle, target_id, proxy).await?;
+            if bundle.decrypted_json != prev_json {
+                let _ = factory::save_bundle_to_storage(provider, target_id, &bundle);
+                if account.is_active && live_matches_target {
+                    let _ = factory::write_bundle_to_live(&bundle);
+                }
+            }
+            Ok(SingleQuotaRefreshOutcome {
+                discovered_email: q.email.clone(),
+                discovered_account_id: None,
+                quota: q,
+            })
+        }
+        _ => Err("Unsupported provider".into()),
+    }
+}
+
+fn apply_refresh_outcome(
+    account: &mut AccountProfile,
+    provider: &str,
+    outcome: SingleQuotaRefreshOutcome,
+) {
+    let quota = outcome.quota;
+    if account.email.is_none() {
+        account.email = outcome.discovered_email.or_else(|| quota.email.clone());
+    }
+    if account.account_id.is_none() {
+        if let Some(aid) = outcome.discovered_account_id {
+            account.account_id = Some(aid);
+        } else if provider != "chatgpt" {
+            if let Some(ref em) = account.email {
+                account.account_id = Some(em.clone());
+            }
+        }
+    }
+    if matches!(
+        account.name.as_str(),
+        "Antigravity Account" | "Factory Account" | "ChatGPT Account"
+    ) {
+        if let Some(ref em) = account.email {
+            let default_label = account.name.as_str();
+            account.name = em.split('@').next().unwrap_or(default_label).to_string();
+        }
+    }
+    if quota.plan_type.is_some() {
+        account.plan_type = quota.plan_type.clone();
+    }
+    account.quota = Some(quota);
+}
+
 pub async fn refresh_quota(
     app_id: &str,
     account_id: Option<String>,
@@ -907,80 +1334,170 @@ pub async fn refresh_quota(
     };
 
     let idx = target_idx.ok_or_else(|| "No account found to refresh quota".to_string())?;
-    let target_id = accounts[idx].id.clone();
-
-    let quota = match provider {
-        "antigravity" => {
-            let data = storage::read_account_data(provider, &target_id, "credential.json")?;
-            let mut payload = String::from_utf8(data).map_err(|e| e.to_string())?;
-            let q = antigravity::query_quota_with_previous(
-                &mut payload,
-                &target_id,
-                proxy,
-                accounts[idx].quota.as_ref(),
-            )
-            .await?;
-            let _ = storage::save_account_data(provider, &target_id, "credential.json", payload.as_bytes());
-            q
-        }
-        "chatgpt" => {
-            let data = storage::read_account_data(provider, &target_id, "auth.json")?;
-            let auth_json = String::from_utf8(data).map_err(|e| e.to_string())?;
-            chatgpt::query_quota(&auth_json, &target_id, proxy).await?
-        }
-        "claude" => {
-            let claude_dir = claude::find_claude_data_dir()
-                .unwrap_or_else(|| std::path::PathBuf::from("."));
-            let data = storage::read_account_data(provider, &target_id, "config_auth.json")?;
-            let auth_cfg = String::from_utf8(data).map_err(|e| e.to_string())?;
-            claude::query_quota(&claude_dir, &auth_cfg, &target_id, proxy).await?
-        }
-        "factory" => {
-            // If the target account is currently active, sync live files from ~/.factory back to storage
-            // only if the live session still belongs to this account
-            let mut live_matches_target = false;
-            if accounts[idx].is_active {
-                if let Ok(live_bundle) = factory::read_live_auth_bundle() {
-                    let live_id = factory::parse_identity(&live_bundle.decrypted_json);
-                    if is_matching_factory_account(&accounts[idx], &live_id) {
-                        live_matches_target = true;
-                        let _ = factory::save_bundle_to_storage(provider, &target_id, &live_bundle);
-                    }
-                }
-            }
-            let mut bundle = factory::load_bundle_from_storage(provider, &target_id)?;
-            let prev_json = bundle.decrypted_json.clone();
-            let q = factory::query_quota(&mut bundle, &target_id, proxy).await?;
-            if bundle.decrypted_json != prev_json {
-                let _ = factory::save_bundle_to_storage(provider, &target_id, &bundle);
-                if accounts[idx].is_active && live_matches_target {
-                    let _ = factory::write_bundle_to_live(&bundle);
-                }
-            }
-            q
-        }
-        _ => return Err("Unsupported provider".into()),
-    };
-
-    accounts[idx].quota = Some(quota.clone());
-    if quota.plan_type.is_some() {
-        accounts[idx].plan_type = quota.plan_type.clone();
-    }
-    if accounts[idx].email.is_none() && quota.email.is_some() {
-        accounts[idx].email = quota.email.clone();
-        if accounts[idx].account_id.is_none() {
-            accounts[idx].account_id = quota.email.clone();
-        }
-        if accounts[idx].name == "Antigravity Account" || accounts[idx].name == "Factory Account" {
-            if let Some(ref em) = quota.email {
-                let default_label = accounts[idx].name.as_str();
-                accounts[idx].name = em.split('@').next().unwrap_or(default_label).to_string();
-            }
-        }
-    }
+    let snapshot = accounts[idx].clone();
+    let outcome = refresh_single_account_quota(provider, &snapshot, proxy).await?;
+    apply_refresh_outcome(&mut accounts[idx], provider, outcome);
+    let quota = accounts[idx].quota.clone().unwrap();
     let _ = storage::save_accounts(provider, &accounts);
 
     Ok(quota)
+}
+
+pub async fn refresh_all_quotas(
+    app_id: &str,
+    proxy: Option<&ProxyConfig>,
+) -> Result<(Vec<AccountProfile>, usize, usize, Option<String>), String> {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    let provider = normalize_provider(app_id)
+        .ok_or_else(|| format!("App '{}' is not supported", app_id))?;
+    let snapshot = list_accounts(app_id)?;
+    if snapshot.is_empty() {
+        return Ok((snapshot, 0, 0, None));
+    }
+
+    let semaphore = Arc::new(Semaphore::new(4));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for acct in snapshot {
+        let permit = semaphore.clone();
+        let prov = provider.to_string();
+        let proxy_owned = proxy.cloned();
+        join_set.spawn(async move {
+            let _acquired = permit.acquire_owned().await;
+            let res = refresh_single_account_quota(&prov, &acct, proxy_owned.as_ref()).await;
+            (acct.id, res)
+        });
+    }
+
+    let mut refreshed = 0usize;
+    let mut failed = 0usize;
+    let mut first_error: Option<String> = None;
+    let mut outcomes: HashMap<String, SingleQuotaRefreshOutcome> = HashMap::new();
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((id, Ok(outcome))) => {
+                if outcome
+                    .quota
+                    .extra_info
+                    .get("quota_summary_stale")
+                    .map(|s| s.as_str())
+                    == Some("true")
+                {
+                    failed += 1;
+                    if first_error.is_none() {
+                        first_error = outcome.quota.extra_info.get("quota_error_message").cloned();
+                    }
+                } else {
+                    refreshed += 1;
+                }
+                outcomes.insert(id, outcome);
+            }
+            Ok((_, Err(e))) => {
+                failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(format!("Refresh task failed: {}", e));
+                }
+            }
+        }
+    }
+
+    let mut latest = storage::load_accounts(provider)?;
+    if !outcomes.is_empty() {
+        for acct in &mut latest {
+            if let Some(outcome) = outcomes.remove(&acct.id) {
+                apply_refresh_outcome(acct, provider, outcome);
+            }
+        }
+        if provider == "chatgpt" {
+            sync_chatgpt_active_account_from_live(&mut latest);
+        }
+        storage::save_accounts(provider, &latest)?;
+    }
+
+    Ok((latest, refreshed, failed, first_error))
+}
+
+pub fn update_account_name(
+    app_id: &str,
+    account_id: &str,
+    new_name: &str,
+) -> Result<AccountProfile, String> {
+    let provider = normalize_provider(app_id)
+        .ok_or_else(|| format!("App '{}' is not supported", app_id))?;
+    let mut accounts = storage::load_accounts(provider)?;
+    let idx = accounts
+        .iter()
+        .position(|a| a.id == account_id)
+        .ok_or_else(|| format!("Account '{}' not found", account_id))?;
+
+    let trimmed = new_name.trim();
+    let resolved = if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else if let Some(ref em) = accounts[idx].email {
+        em.split('@')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Account")
+            .to_string()
+    } else {
+        match provider {
+            "chatgpt" => "ChatGPT Account".into(),
+            "antigravity" => "Antigravity Account".into(),
+            "claude" => "Claude Account".into(),
+            "factory" => "Factory Account".into(),
+            _ => "Account".into(),
+        }
+    };
+
+    accounts[idx].name = resolved;
+    storage::save_accounts(provider, &accounts)?;
+    Ok(accounts[idx].clone())
+}
+
+pub async fn consume_chatgpt_reset_credit(
+    account_id: &str,
+    credit_id: &str,
+    proxy: Option<&ProxyConfig>,
+) -> Result<AccountQuota, String> {
+    let accounts = storage::load_accounts("chatgpt")?;
+    let idx = accounts
+        .iter()
+        .position(|a| a.id == account_id)
+        .ok_or_else(|| format!("Account '{}' not found", account_id))?;
+
+    let live_matches_target = sync_chatgpt_live_to_storage_if_matching(&accounts[idx]);
+    let data = storage::read_account_data("chatgpt", account_id, "auth.json")?;
+    let mut auth_json = String::from_utf8(data).map_err(|e| e.to_string())?;
+    let prev_auth = auth_json.clone();
+
+    let idempotency_key = Uuid::new_v4().to_string();
+    let outcome = chatgpt::consume_reset_credit_via_codex_cli(
+        &mut auth_json,
+        credit_id,
+        &idempotency_key,
+        proxy,
+    )
+    .await?;
+
+    if auth_json != prev_auth {
+        let _ = storage::save_account_data("chatgpt", account_id, "auth.json", auth_json.as_bytes());
+        if live_matches_target {
+            write_chatgpt_live_if_matching(&accounts[idx], &auth_json);
+        }
+    }
+
+    let mut q = refresh_quota("chatgpt", Some(account_id.to_string()), proxy).await?;
+    q.extra_info.insert("last_reset_credit_outcome".into(), outcome);
+    Ok(q)
 }
 
 pub async fn reset_app_login_state(
@@ -1305,6 +1822,43 @@ mod tests {
             .join("globalStorage")
             .join("state.vscdb")
             .is_file());
+    }
+
+    #[test]
+    fn test_sync_chatgpt_active_flags_clears_stale_when_live_is_unregistered() {
+        let make_acct = |id: &str, aid: &str, email: &str, active: bool| AccountProfile {
+            id: id.into(),
+            provider: "chatgpt".into(),
+            name: id.into(),
+            email: Some(email.into()),
+            account_id: Some(aid.into()),
+            plan_type: Some("Plus".into()),
+            created_at: "".into(),
+            last_used_at: None,
+            is_active: active,
+            quota: None,
+        };
+
+        let mut accounts = vec![
+            make_acct("a1", "org-1", "a1@example.com", true),
+            make_acct("a2", "org-2", "a2@example.com", false),
+        ];
+
+        // 1. Switching live auth to a2 updates active flag to a2
+        let live_a2 = r#"{"tokens":{"account_id":"org-2","access_token":"tok2"}}"#;
+        let (matched, changed) = sync_chatgpt_active_flags_for_live_auth(&mut accounts, Some(live_a2));
+        assert_eq!(matched, Some(1));
+        assert!(changed);
+        assert!(!accounts[0].is_active);
+        assert!(accounts[1].is_active);
+
+        // 2. Switching live auth to an unregistered account clears all active flags
+        let live_ext = r#"{"tokens":{"account_id":"org-external","access_token":"tokExt"}}"#;
+        let (matched2, changed2) = sync_chatgpt_active_flags_for_live_auth(&mut accounts, Some(live_ext));
+        assert_eq!(matched2, None);
+        assert!(changed2);
+        assert!(!accounts[0].is_active);
+        assert!(!accounts[1].is_active);
     }
 }
 

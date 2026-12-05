@@ -1284,10 +1284,9 @@ async fn exchange_and_save_chatgpt(
     let is_first = existing.is_empty();
     let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-    let existing_pos = identity
-        .email
-        .as_ref()
-        .and_then(|em| existing.iter().position(|a| a.email.as_deref() == Some(em.as_str())));
+    let existing_pos = existing
+        .iter()
+        .position(|a| chatgpt::is_matching_account(a, &identity));
 
     let target_id = if let Some(pos) = existing_pos {
         existing[pos].id.clone()
@@ -1311,16 +1310,31 @@ async fn exchange_and_save_chatgpt(
         }
     }
 
-    let serialized = serde_json::to_string_pretty(&auth_val).map_err(|e| e.to_string())?;
+    let mut serialized = serde_json::to_string_pretty(&auth_val).map_err(|e| e.to_string())?;
+    let prev_serialized = serialized.clone();
 
     storage::save_account_data(provider, &target_id, "auth.json", serialized.as_bytes())?;
-    let quota = chatgpt::query_quota(&serialized, &target_id, proxy).await.ok();
+    let prev_quota = existing_pos.and_then(|p| existing[p].quota.clone());
+    let quota = chatgpt::query_quota_with_previous(
+        &mut serialized,
+        &target_id,
+        proxy,
+        prev_quota.as_ref(),
+    )
+    .await
+    .ok();
 
+    if serialized != prev_serialized {
+        let _ = storage::save_account_data(provider, &target_id, "auth.json", serialized.as_bytes());
+    }
+
+    let identity = chatgpt::parse_identity_from_auth(&serialized);
     let display_name = custom_name.clone().unwrap_or_else(|| {
         identity
             .email
             .as_ref()
             .and_then(|em| em.split('@').next())
+            .filter(|s| !s.is_empty())
             .unwrap_or("ChatGPT Account")
             .to_string()
     });
@@ -1348,11 +1362,16 @@ async fn exchange_and_save_chatgpt(
         provider: provider.into(),
         name: display_name,
         email: identity.email.clone(),
-        account_id: identity.account_id.or(identity.email),
+        account_id: identity.account_id,
         plan_type: quota
             .as_ref()
             .and_then(|q| q.plan_type.clone())
-            .or(identity.plan_type),
+            .or_else(|| {
+                identity
+                    .plan_type
+                    .as_deref()
+                    .and_then(chatgpt::format_plan_label)
+            }),
         created_at: now_str.clone(),
         last_used_at: if is_first { Some(now_str) } else { None },
         is_active: is_first,

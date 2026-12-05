@@ -573,7 +573,7 @@ pub fn launch_target_process(
 #[cfg(target_os = "macos")]
 pub fn discover_target_executable(app_id: &str) -> Option<String> {
     let bundle_candidates: &[&str] = match app_id {
-        "chatgpt" => &["ChatGPT.app"],
+        "chatgpt" => &["ChatGPT.app", "Codex.app"],
         "claude" => &["Claude.app", "Claude Desktop.app"],
         "gemini" => &["Gemini.app", "Google Gemini.app"],
         "antigravity-app" => &["Antigravity.app"],

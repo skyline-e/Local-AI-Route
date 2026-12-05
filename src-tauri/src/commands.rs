@@ -365,6 +365,55 @@ pub async fn refresh_quota(
     crate::accounts::refresh_quota(&app_id, account_id, Some(&proxy)).await
 }
 
+#[derive(serde::Serialize)]
+pub struct BatchQuotaRefreshResult {
+    pub accounts: Vec<AccountProfile>,
+    pub refreshed: usize,
+    pub failed: usize,
+    pub first_error: Option<String>,
+}
+
+#[tauri::command]
+pub async fn refresh_all_quotas(
+    app_id: String,
+    state: State<'_, AppState>,
+) -> Result<BatchQuotaRefreshResult, String> {
+    let proxy = {
+        let settings = safe_lock(&state.settings);
+        settings.proxy.clone()
+    };
+    let (accounts, refreshed, failed, first_error) =
+        crate::accounts::refresh_all_quotas(&app_id, Some(&proxy)).await?;
+    Ok(BatchQuotaRefreshResult {
+        accounts,
+        refreshed,
+        failed,
+        first_error,
+    })
+}
+
+#[tauri::command]
+pub fn update_account_name(
+    app_id: String,
+    account_id: String,
+    name: String,
+) -> Result<AccountProfile, String> {
+    crate::accounts::update_account_name(&app_id, &account_id, &name)
+}
+
+#[tauri::command]
+pub async fn consume_chatgpt_reset_credit(
+    account_id: String,
+    credit_id: String,
+    state: State<'_, AppState>,
+) -> Result<AccountQuota, String> {
+    let proxy = {
+        let settings = safe_lock(&state.settings);
+        settings.proxy.clone()
+    };
+    crate::accounts::consume_chatgpt_reset_credit(&account_id, &credit_id, Some(&proxy)).await
+}
+
 #[tauri::command]
 pub fn prepare_new_claude_login() -> Result<String, String> {
     crate::accounts::prepare_new_claude_login()

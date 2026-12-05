@@ -24,6 +24,13 @@ import {
 } from "./antigravityQuota";
 import AntigravityQuotaPanel from "./components/AntigravityQuotaPanel.vue";
 import {
+  getChatgptQuotaView,
+  getChatgptMiniPills,
+  type ChatgptMiniPill,
+  type ChatgptQuotaView,
+} from "./chatgptQuota";
+import ChatgptQuotaPanel from "./components/ChatgptQuotaPanel.vue";
+import {
   ShieldCheck,
   ShieldOff,
   Zap,
@@ -62,6 +69,8 @@ import {
   PlusCircle,
   Calendar,
   LogOut,
+  Pencil,
+  Upload,
 } from "lucide-vue-next";
 
 const settings = ref<AppSettings>({
@@ -673,6 +682,8 @@ const isSwitchingAccount = ref(false);
 const isRefreshingQuota = ref(false);
 const isDeletingAccount = ref(false);
 const isResettingLogin = ref(false);
+const isConsumingResetCredit = ref(false);
+const nowMs = ref(Date.now());
 
 const isSupportsAccounts = computed(() => {
   return ["chatgpt", "claude", "antigravity-app", "antigravity-ide", "factory"].includes(currentTarget.value?.id || "");
@@ -810,11 +821,37 @@ const activeAntigravityQuotaView = computed(() => {
   return getAntigravityQuotaView(acct, currentLang.value);
 });
 
+const activeChatgptQuotaView = computed(() => {
+  const acct = activeAccount.value;
+  if (!acct || (acct.quota?.provider !== "chatgpt" && acct.provider !== "chatgpt")) return null;
+  return getChatgptQuotaView(acct, currentLang.value);
+});
+
 const antigravityMiniPillsByAccountId = computed<Record<string, AntigravityMiniPill[]>>(() => {
   const map: Record<string, AntigravityMiniPill[]> = {};
   for (const acct of accounts.value) {
     if (acct.quota?.provider === "antigravity") {
       map[acct.id] = getAntigravityMiniPills(acct, currentLang.value);
+    }
+  }
+  return map;
+});
+
+const chatgptMiniPillsByAccountId = computed<Record<string, ChatgptMiniPill[]>>(() => {
+  const map: Record<string, ChatgptMiniPill[]> = {};
+  for (const acct of accounts.value) {
+    if (acct.quota?.provider === "chatgpt" || acct.provider === "chatgpt") {
+      map[acct.id] = getChatgptMiniPills(acct, currentLang.value);
+    }
+  }
+  return map;
+});
+
+const chatgptViewsByAccountId = computed<Record<string, ChatgptQuotaView>>(() => {
+  const map: Record<string, ChatgptQuotaView> = {};
+  for (const acct of accounts.value) {
+    if (acct.quota?.provider === "chatgpt" || acct.provider === "chatgpt") {
+      map[acct.id] = getChatgptQuotaView(acct, currentLang.value);
     }
   }
   return map;
@@ -913,16 +950,108 @@ async function handleRefreshQuota(accountId?: string) {
   if (!currentId) return;
   isRefreshingQuota.value = true;
   try {
-    await invoke<AccountQuota>("refresh_quota", {
+    if (!accountId && currentId === "chatgpt" && accounts.value.length > 0) {
+      const res = await invoke<{
+        accounts: AccountProfile[];
+        refreshed: number;
+        failed: number;
+        first_error?: string;
+      }>("refresh_all_quotas", { appId: currentId });
+      accounts.value = res.accounts;
+      if (res.failed === 0) {
+        showToast(t("quota_all_updated"), "success");
+      } else if (res.refreshed > 0) {
+        showToast(
+          res.first_error ? `${t("quota_partial_updated")}: ${res.first_error}` : t("quota_partial_updated"),
+          "warn",
+          5000,
+        );
+      } else {
+        showToast(`刷新配额失败: ${res.first_error || t("quota_cached_refresh_failed")}`, "error", 5000);
+      }
+      return;
+    }
+
+    const q = await invoke<AccountQuota>("refresh_quota", {
       appId: currentId,
       accountId: accountId || null,
     });
-    showToast("配额数据已更新", "success");
+    if (q.extra_info?.["quota_summary_stale"] === "true") {
+      const errMsg = q.extra_info?.["quota_error_message"] || t("quota_cached_refresh_failed");
+      showToast(`${t("quota_cached_refresh_failed")}: ${errMsg}`, "warn", 5000);
+    } else {
+      showToast("配额数据已更新", "success");
+    }
     await loadAccountsForCurrent();
   } catch (err) {
     showToast(`刷新配额失败: ${err}`, "error");
   } finally {
     isRefreshingQuota.value = false;
+  }
+}
+
+async function handleConsumeResetCredit(creditId: string) {
+  const acct = activeAccount.value;
+  if (!acct || isConsumingResetCredit.value) return;
+  isConsumingResetCredit.value = true;
+  try {
+    await invoke<AccountQuota>("consume_chatgpt_reset_credit", {
+      accountId: acct.id,
+      creditId,
+    });
+    showToast(t("chatgpt_reset_credit_consumed"), "success");
+    await loadAccountsForCurrent();
+  } catch (err) {
+    showToast(`${err}`, "error", 5000);
+  } finally {
+    isConsumingResetCredit.value = false;
+  }
+}
+
+// Rename / Account Note Modal
+const renameAccountModal = ref<{
+  open: boolean;
+  appId: string;
+  account: AccountProfile | null;
+  name: string;
+  isSaving: boolean;
+}>({
+  open: false,
+  appId: "",
+  account: null,
+  name: "",
+  isSaving: false,
+});
+
+function openRenameAccountModal(acct: AccountProfile) {
+  const currentId = currentTarget.value?.id;
+  if (!currentId) return;
+  renameAccountModal.value = {
+    open: true,
+    appId: currentId,
+    account: acct,
+    name: acct.name,
+    isSaving: false,
+  };
+}
+
+async function executeRenameAccount() {
+  const { appId, account, name, isSaving } = renameAccountModal.value;
+  if (!appId || !account || isSaving) return;
+  renameAccountModal.value.isSaving = true;
+  try {
+    await invoke<AccountProfile>("update_account_name", {
+      appId,
+      accountId: account.id,
+      name,
+    });
+    renameAccountModal.value.open = false;
+    showToast(t("account_name_updated"), "success");
+    await loadAccountsForCurrent();
+  } catch (err) {
+    showToast(`${err}`, "error");
+  } finally {
+    renameAccountModal.value.isSaving = false;
   }
 }
 
@@ -1027,12 +1156,17 @@ const addAccountModal = ref<{
   tab: "oauth" | "manual";
   name: string;
   content: string;
+  manualError: string;
+  isSubmitting: boolean;
 }>({
   open: false,
   tab: "oauth",
   name: "",
   content: "",
+  manualError: "",
+  isSubmitting: false,
 });
+const jsonFileInput = ref<HTMLInputElement | null>(null);
 
 const oauthState = ref<{
   isStarting: boolean;
@@ -1086,6 +1220,8 @@ function openAddAccountModal(tab: "oauth" | "manual" = "oauth", autoStartOAuth =
     tab,
     name: "",
     content: "",
+    manualError: "",
+    isSubmitting: false,
   };
   oauthState.value = {
     isStarting: false,
@@ -1206,14 +1342,39 @@ async function reopenOAuthBrowser() {
   }
 }
 
+function triggerJsonFilePicker() {
+  jsonFileInput.value?.click();
+}
+
+async function handleJsonFileSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    addAccountModal.value.content = text;
+    addAccountModal.value.manualError = "";
+    showToast(`${t("account_import_file_loaded")}: ${file.name}`, "success");
+  } catch (err) {
+    addAccountModal.value.manualError = `${t("account_import_file_failed")}: ${err}`;
+  } finally {
+    input.value = "";
+  }
+}
+
 async function handleAddAccountSubmit() {
   const currentId = currentTarget.value?.id;
   if (!currentId || !addAccountModal.value.content.trim()) {
     showToast(t("toast_fill_fields"), "warn");
     return;
   }
+  if (addAccountModal.value.isSubmitting) return;
+  addAccountModal.value.isSubmitting = true;
+  addAccountModal.value.manualError = "";
   const accountLabel =
-    addAccountModal.value.name.trim() || `${currentTarget.value?.name || "AI"} Account`;
+    currentId === "chatgpt"
+      ? addAccountModal.value.name.trim()
+      : addAccountModal.value.name.trim() || `${currentTarget.value?.name || "AI"} Account`;
   try {
     await invoke<AccountProfile>("add_manual_account", {
       appId: currentId,
@@ -1224,7 +1385,10 @@ async function handleAddAccountSubmit() {
     await closeAddAccountModal();
     await loadAccountsForCurrent();
   } catch (err) {
+    addAccountModal.value.manualError = `${err}`;
     showToast(`添加账号失败: ${err}`, "error");
+  } finally {
+    addAccountModal.value.isSubmitting = false;
   }
 }
 
@@ -1268,7 +1432,10 @@ onMounted(async () => {
     await loadAccountsForCurrent();
   }
 
-  statusPollTimer = window.setInterval(refreshStatuses, 2500);
+  statusPollTimer = window.setInterval(() => {
+    nowMs.value = Date.now();
+    refreshStatuses();
+  }, 2500);
 });
 
 onUnmounted(() => {
@@ -2070,8 +2237,8 @@ onUnmounted(() => {
                         </span>
                       </template>
 
-                      <!-- ChatGPT Subscription Expiry Badge -->
-                      <template v-if="activeAccount.quota?.extra_info?.['subscription_expires_at']">
+                      <!-- ChatGPT Subscription Expiry Badge (when fallback view is shown; ChatgptQuotaPanel renders full live strip) -->
+                      <template v-if="!activeChatgptQuotaView && activeAccount.quota?.extra_info?.['subscription_expires_at']">
                         <span
                           v-if="activeAccount.quota.extra_info['subscription_is_expired'] === 'true'"
                           class="text-[10px] font-medium px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800/80 flex items-center gap-1"
@@ -2110,6 +2277,16 @@ onUnmounted(() => {
                 :format-countdown="formatCountdown"
                 @open-validation-url="openValidationUrl"
                 @copy-validation-url="copyValidationUrl"
+              />
+
+              <!-- ChatGPT Quota View (5h/7d Windows + Live Subscription + Reset Credits) -->
+              <ChatgptQuotaPanel
+                v-else-if="activeChatgptQuotaView"
+                :view="activeChatgptQuotaView"
+                :format-countdown="formatCountdown"
+                :is-consuming-credit="isConsumingResetCredit"
+                :now-ms="nowMs"
+                @consume-reset-credit="handleConsumeResetCredit"
               />
 
               <!-- Quota Windows Grid (Other Providers) -->
@@ -2279,6 +2456,64 @@ onUnmounted(() => {
                           {{ pill.shortLabel }} {{ pill.percentageText }}
                         </span>
                       </div>
+                      <div
+                        v-else-if="
+                          chatgptMiniPillsByAccountId[acct.id]?.length ||
+                          chatgptViewsByAccountId[acct.id]?.subscription.source !== 'none' ||
+                          chatgptViewsByAccountId[acct.id]?.subscription.refreshError ||
+                          chatgptViewsByAccountId[acct.id]?.errorMessage
+                        "
+                        class="flex items-center gap-1 flex-wrap mt-1"
+                      >
+                        <span
+                          v-for="pill in chatgptMiniPillsByAccountId[acct.id]"
+                          :key="pill.key"
+                          :class="[
+                            'text-[10px] font-mono px-1.5 py-0.5 rounded border',
+                            pill.quotaClass === 'low'
+                              ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800/70'
+                              : pill.quotaClass === 'medium'
+                              ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-800/70'
+                              : pill.quotaClass === 'high'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/70'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                          ]"
+                          :title="pill.stale ? t('quota_cached_refresh_failed') : undefined"
+                        >
+                          {{ pill.shortLabel }} {{ pill.percentageText }}<template v-if="pill.stale"> *</template>
+                        </span>
+                        <span
+                          v-if="chatgptViewsByAccountId[acct.id]?.subscription.planType?.toLowerCase() === 'free'"
+                          class="text-[10px] px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                        >
+                          {{ t("chatgpt_sub_free") }}
+                        </span>
+                        <span
+                          v-else-if="chatgptViewsByAccountId[acct.id]?.subscription.isActive === false"
+                          class="text-[10px] px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400"
+                        >
+                          {{ t("chatgpt_sub_inactive") }}
+                        </span>
+                        <span
+                          v-else-if="chatgptViewsByAccountId[acct.id]?.subscription.expiresDate"
+                          class="text-[10px] font-mono px-1.5 py-0.5 rounded border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-600 dark:text-indigo-300"
+                        >
+                          {{ chatgptViewsByAccountId[acct.id].subscription.expiresDate }}
+                        </span>
+                        <span
+                          v-if="chatgptViewsByAccountId[acct.id]?.subscription.isDelinquent"
+                          class="text-[10px] px-1.5 py-0.5 rounded border border-rose-300 dark:border-rose-800 bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300"
+                        >
+                          {{ t("chatgpt_sub_delinquent") }}
+                        </span>
+                        <span
+                          v-if="chatgptViewsByAccountId[acct.id]?.isStale || chatgptViewsByAccountId[acct.id]?.subscription.isStale || chatgptViewsByAccountId[acct.id]?.subscription.refreshError"
+                          class="text-[10px] px-1.5 py-0.5 rounded border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/30 text-amber-600 dark:text-amber-400"
+                          :title="chatgptViewsByAccountId[acct.id]?.errorMessage || chatgptViewsByAccountId[acct.id]?.subscription.refreshError"
+                        >
+                          {{ t("chatgpt_sub_needs_update") }}
+                        </span>
+                      </div>
                     </div>
                   </div>
 
@@ -2292,6 +2527,15 @@ onUnmounted(() => {
                     >
                       <ArrowRightLeft class="w-3 h-3" />
                       <span>{{ t("btn_switch") }}</span>
+                    </button>
+
+                    <button
+                      @click="openRenameAccountModal(acct)"
+                      :disabled="isResettingLogin"
+                      class="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition disabled:opacity-50"
+                      :title="t('btn_edit_account_name')"
+                    >
+                      <Pencil class="w-3.5 h-3.5" />
                     </button>
 
                     <button
@@ -2966,9 +3210,27 @@ onUnmounted(() => {
         <!-- TAB 2: Manual Paste Credential -->
         <div v-else class="space-y-3">
           <div>
-            <label class="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-              {{ t("account_credential_content") }}
-            </label>
+            <div class="flex items-center justify-between mb-1">
+              <label class="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                {{ t("account_credential_content") }}
+              </label>
+              <button
+                type="button"
+                @click="triggerJsonFilePicker"
+                class="px-2 py-1 text-[11px] font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 flex items-center gap-1 transition"
+                :title="t('account_import_file_tip')"
+              >
+                <Upload class="w-3 h-3 text-sky-500" />
+                <span>{{ t("btn_import_json_file") }}</span>
+              </button>
+              <input
+                ref="jsonFileInput"
+                type="file"
+                accept=".json,application/json,text/plain"
+                class="hidden"
+                @change="handleJsonFileSelected"
+              />
+            </div>
             <textarea
               v-model="addAccountModal.content"
               rows="6"
@@ -2976,19 +3238,72 @@ onUnmounted(() => {
               class="w-full text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 p-2.5 focus:ring-2 focus:ring-sky-500 outline-none"
             ></textarea>
           </div>
+          <div
+            v-if="addAccountModal.manualError"
+            class="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs flex items-start gap-2"
+          >
+            <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
+            <span class="break-words">{{ addAccountModal.manualError }}</span>
+          </div>
         </div>
 
         <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-700/60">
           <button
             @click="closeAddAccountModal"
-            class="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition"
+            :disabled="addAccountModal.isSubmitting"
+            class="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition disabled:opacity-50"
           >
             {{ t("btn_cancel") }}
           </button>
           <button
             v-if="addAccountModal.tab === 'manual'"
             @click="handleAddAccountSubmit"
-            class="px-4 py-1.5 text-xs font-semibold rounded-lg bg-sky-600 hover:bg-sky-700 text-white shadow-sm transition"
+            :disabled="addAccountModal.isSubmitting"
+            class="px-4 py-1.5 text-xs font-semibold rounded-lg bg-sky-600 hover:bg-sky-700 text-white shadow-sm transition flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <RotateCw v-if="addAccountModal.isSubmitting" class="w-3.5 h-3.5 animate-spin" />
+            <span>{{ t("btn_confirm") }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Rename Account / Edit Note Modal -->
+    <div
+      v-if="renameAccountModal.open && renameAccountModal.account"
+      class="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in"
+    >
+      <div class="bg-white dark:bg-slate-800 rounded-xl max-w-sm w-full p-5 space-y-4 shadow-xl border border-slate-200 dark:border-slate-700">
+        <div class="flex items-center justify-between border-b border-slate-100 dark:border-slate-700/60 pb-2.5">
+          <h3 class="text-sm font-bold text-slate-900 dark:text-white">{{ t("edit_account_name_title") }}</h3>
+          <button @click="renameAccountModal.open = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200">
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+            {{ t("account_custom_name") }}
+          </label>
+          <input
+            v-model="renameAccountModal.name"
+            type="text"
+            :placeholder="t('account_name_optional_placeholder')"
+            @keydown.enter="executeRenameAccount"
+            class="w-full text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 p-2.5 focus:ring-2 focus:ring-sky-500 outline-none"
+          />
+        </div>
+        <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-700/60">
+          <button
+            @click="renameAccountModal.open = false"
+            :disabled="renameAccountModal.isSaving"
+            class="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition disabled:opacity-50"
+          >
+            {{ t("btn_cancel") }}
+          </button>
+          <button
+            @click="executeRenameAccount"
+            :disabled="renameAccountModal.isSaving"
+            class="px-4 py-1.5 text-xs font-semibold rounded-lg bg-sky-600 hover:bg-sky-700 text-white shadow-sm transition disabled:opacity-50"
           >
             {{ t("btn_confirm") }}
           </button>
