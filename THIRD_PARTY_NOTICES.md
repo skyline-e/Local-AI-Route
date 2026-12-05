@@ -41,6 +41,12 @@
    - License: MIT License
    - Referenced concepts: Claude Desktop multi-account profile isolation, Windows DPAPI + AES-256-GCM Chromium v10 encrypted token cache extraction (`oauth:tokenCacheV2`), Network Cookies store backup and restoration, Anthropic OAuth usage querying (`/api/oauth/usage` with beta header), and fresh login state preparation.
 
+8. **Antigravity Cleaner (`dalroot/antigravity-cleaner`)**
+   - Repository: https://github.com/dalroot/antigravity-cleaner
+   - Copyright (c) 2024-2026 Antigravity Cleaner Authors
+   - License: Apache License 2.0
+   - Referenced concepts: Multi-target Antigravity binary and extension patching (`language_server` wildcarded x64/ARM64 signatures, `agy` CLI multi-gate signatures, flexible IDE `main.js` signature, exact-length `app.asar` Zero-Log / `write EIO` shield, VS Code extension channel-lock & re-download guard), deep V8/Partition bytecode cache cleanup, and macOS bundle quarantine clearing / ad-hoc re-signing.
+
 ---
 
 ## Core Open-Source Dependencies

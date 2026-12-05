@@ -202,7 +202,9 @@ export const messages = {
     btn_region_restore: "还原原始文件",
     region_unlock_running_note: "请先完全退出该应用及其后台进程，再修改安装文件。",
     region_target_label: "修改文件",
+    region_targets_label: "检测到的目标组件",
     region_backup_label: "原始备份",
+    region_backed_up_badge: "已备份",
   },
   "en-US": {
     app_title: "Local-AI-Route",
@@ -391,7 +393,9 @@ export const messages = {
     btn_region_restore: "Restore Original",
     region_unlock_running_note: "Quit the app and its background processes completely before changing installation files.",
     region_target_label: "Target file",
+    region_targets_label: "Detected targets",
     region_backup_label: "Original backup",
+    region_backed_up_badge: "Backed up",
   },
 };
 

@@ -501,12 +501,22 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[derive(serde::Serialize)]
+pub struct EligibilityTargetDto {
+    pub kind: String,
+    pub label: String,
+    pub status: String,
+    pub target_path: String,
+    pub backup_path: String,
+}
+
+#[derive(serde::Serialize)]
 pub struct EligibilityStatusDto {
     pub app_id: String,
     pub status: String,
     pub target_path: String,
     pub backup_path: String,
     pub message: String,
+    pub targets: Vec<EligibilityTargetDto>,
 }
 
 fn eligibility_dto(status: crate::core::eligibility::EligibilityStatus) -> EligibilityStatusDto {
@@ -516,6 +526,17 @@ fn eligibility_dto(status: crate::core::eligibility::EligibilityStatus) -> Eligi
         target_path: status.target_path,
         backup_path: status.backup_path,
         message: status.message,
+        targets: status
+            .targets
+            .into_iter()
+            .map(|t| EligibilityTargetDto {
+                kind: t.kind,
+                label: t.label,
+                status: t.status.as_str().to_string(),
+                target_path: t.target_path,
+                backup_path: t.backup_path,
+            })
+            .collect(),
     }
 }
 

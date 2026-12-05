@@ -5,17 +5,48 @@ import struct
 import tempfile
 
 
-X64_ORIGINAL = re.compile(rb"\x80\x78\x08\x00\x74.\x48\x8b\x54\x24\x70\x48\x89\x50\x60", re.S)
-X64_PATCHED = re.compile(rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60", re.S)
+X64_ORIGINAL = re.compile(rb"\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60", re.S)
+X64_PATCHED = re.compile(rb"\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60", re.S)
 X64_FIX = b"\xc6\x40\x08\x01\x90\x90"
-ARM_ORIGINAL = re.compile(
-    rb"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3].[\x00-\x07]\x36\xe3\x13\x48\xa9\x03\x10\x06\xa9",
-    re.S,
-)
-ARM_PATCHED = re.compile(rb"\x23\x00\x80\x52\x03\x20\x00\x39\xe3\x13\x48\xa9\x03\x10\x06\xa9", re.S)
+ARM_ORIGINAL = re.compile(rb"\x03\x20\x40\x39...\x36....\x03\x10\x06\xa9", re.S)
+ARM_PATCHED = re.compile(rb"\x23\x00\x80\x52\x03\x20\x00\x39....\x03\x10\x06\xa9", re.S)
 ARM_FIX = b"\x23\x00\x80\x52\x03\x20\x00\x39"
-IDE_ORIGINAL = re.compile(rb"(resetIsTierGCPTos\(\),)this\.[A-Za-z_$0-9]+\.isGoogleInternal")
-IDE_PATCHED = re.compile(rb"resetIsTierGCPTos\(\),true")
+AGY_X64_ORIGINAL = re.compile(rb"\x48\x85\xc0\x0f\x84....\x80\x78\x08\x00\x0f\x85....", re.S)
+AGY_X64_PATCHED = re.compile(rb"\x48\x85\xc0\x0f\x84....\x48\x85\xc0\x90\x0f\x85....", re.S)
+AGY_X64_FIX = b"\x48\x85\xc0\x90"
+AGY_ARM_W1_ORIGINAL = re.compile(rb"...\xb5...\xb4\x01\x20\x40\x39...\x37", re.S)
+AGY_ARM_W1_PATCHED = re.compile(rb"...\xb5...\xb4\x21\x00\x80\x52...\x37", re.S)
+AGY_ARM_W1_FIX = b"\x21\x00\x80\x52"
+AGY_ARM_W4_ORIGINAL = re.compile(rb"...\xb4\x04\x20\x40\x39...\x37\x04\x94\x44\xa9", re.S)
+AGY_ARM_W4_PATCHED = re.compile(rb"...\xb4\x24\x00\x80\x52...\x37\x04\x94\x44\xa9", re.S)
+AGY_ARM_W4_FIX = b"\x24\x00\x80\x52"
+AGY_ARM_W2_ORIGINAL = re.compile(rb"...\xb5...\xb4\x02\x20\x40\x39...\x37", re.S)
+AGY_ARM_W2_PATCHED = re.compile(rb"...\xb5...\xb4\x22\x00\x80\x52...\x37", re.S)
+AGY_ARM_W2_FIX = b"\x22\x00\x80\x52"
+IDE_ORIGINAL = re.compile(rb"(resetIsTierGCPTos\(\)\s*,\s*)(?:this\.)?[A-Za-z_$0-9.]*isGoogleInternal\b")
+IDE_PATCHED = re.compile(rb"resetIsTierGCPTos\(\)\s*,\s*true\b")
+VSCODE_CLASSIC = re.compile(
+    rb"const\s+isChannelChanged\s*=\s*manifestFetched\s*&&\s*lastInstalledUrl\s*!==\s*releaseBaseUrl;"
+)
+VSCODE_MINIFIED = re.compile(
+    rb"let\s+([a-zA-Z0-9_$]+)\s*=\s*[^;\n]+;(\s*[a-zA-Z0-9_$]+\s*&&.{0,400}?\[INSTALL\]\s*Release channel change detected)"
+)
+VSCODE_DOWNLOAD_GUARD = re.compile(
+    rb"(([a-zA-Z0-9_$]+)\.appendLine\(\s*['\"]\[INSTALL\]\s*Checking Antigravity releases\.\.\.['\"]\s*\);)"
+)
+ASAR_CONSOLE_TARGET = b"format: DEFAULT_FORMAT,\n    level: 'silly',"
+ASAR_CONSOLE_PATCHED = b"format: DEFAULT_FORMAT,\n    level: false,  "
+ASAR_WRITE_FN_TARGET = (
+    b"    writeFn({ message }) {\n"
+    b"      const consoleLogFn = consoleMethods[message.level] || consoleMethods.info;\n"
+    b"      consoleLogFn(...message.data);\n"
+    b"    },"
+)
+ASAR_WRITE_FN_PATCHED = (
+    b"    writeFn({ message }) {\n"
+    b"      try { (consoleMethods[message.level] || consoleMethods.info)(...message.data); } catch (_) {}\n"
+    b"                      },"
+)
 
 
 def pe(code: bytes) -> bytes:
@@ -63,6 +94,46 @@ def check_binary():
     forced = bytearray(arm)
     forced[: len(ARM_FIX)] = ARM_FIX
     assert ARM_PATCHED.fullmatch(bytes(forced))
+
+    agy_gate = b"\x48\x85\xc0\x0f\x84\x10\x00\x00\x00\x80\x78\x08\x00\x0f\x85\x20\x00\x00\x00"
+    agy_blob = pe(agy_gate)
+    agy_span = executable_range(agy_blob)
+    agy_off = one(AGY_X64_ORIGINAL, agy_blob, agy_span)
+    agy_patched = bytearray(agy_blob)
+    agy_patched[agy_off + 9:agy_off + 9 + len(AGY_X64_FIX)] = AGY_X64_FIX
+    assert one(AGY_X64_PATCHED, bytes(agy_patched), agy_span) == agy_off
+
+    assert len(ASAR_CONSOLE_TARGET) == len(ASAR_CONSOLE_PATCHED)
+    assert len(ASAR_WRITE_FN_TARGET) == len(ASAR_WRITE_FN_PATCHED)
+
+    w1 = bytearray(b"\x20\x01\x00\xb5\x40\x02\x00\xb4\x01\x20\x40\x39\x61\x00\x00\x37")
+    assert AGY_ARM_W1_ORIGINAL.fullmatch(bytes(w1))
+    w1[8:12] = AGY_ARM_W1_FIX
+    assert AGY_ARM_W1_PATCHED.fullmatch(bytes(w1))
+
+    w4 = bytearray(b"\x80\x00\x00\xb4\x04\x20\x40\x39\x44\x00\x00\x37\x04\x94\x44\xa9")
+    assert AGY_ARM_W4_ORIGINAL.fullmatch(bytes(w4))
+    w4[4:8] = AGY_ARM_W4_FIX
+    assert AGY_ARM_W4_PATCHED.fullmatch(bytes(w4))
+
+    w2 = bytearray(b"\x20\x01\x00\xb5\x40\x02\x00\xb4\x02\x20\x40\x39\x62\x00\x00\x37")
+    assert AGY_ARM_W2_ORIGINAL.fullmatch(bytes(w2))
+    w2[8:12] = AGY_ARM_W2_FIX
+    assert AGY_ARM_W2_PATCHED.fullmatch(bytes(w2))
+
+    ext_classic = (
+        b"const isChannelChanged = manifestFetched && lastInstalledUrl !== releaseBaseUrl;\n"
+        b"logCh.appendLine('[INSTALL] Checking Antigravity releases...');\n"
+    )
+    assert VSCODE_CLASSIC.search(ext_classic)
+    m = VSCODE_DOWNLOAD_GUARD.search(ext_classic)
+    assert m and m.group(2) == b"logCh"
+    ext_v114 = (
+        b"let rh=sa&&Ud&&a&&!Mi&&!g;rh&&(Ld&&ii&&m.appendLine(`[INSTALL] Custom release URL override "
+        b"active ('${Cj}' -> '${kb}'); allowing downgrade from v${Ic} to v${ac}.`),"
+        b"m.appendLine(`[INSTALL] Release channel change detected (last installed URL: '${Cj}', target URL: '${kb}').`));"
+    )
+    assert VSCODE_MINIFIED.search(ext_v114)
 
 
 def check_files():

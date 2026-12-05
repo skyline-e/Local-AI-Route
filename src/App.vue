@@ -1895,7 +1895,39 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div v-if="eligibility?.target_path" class="text-[11px] text-slate-400 space-y-1">
+            <div v-if="eligibility?.targets?.length" class="text-[11px] text-slate-500 dark:text-slate-400 space-y-1.5 pt-1 border-t border-violet-200/50 dark:border-violet-900/40">
+              <p class="font-medium text-slate-600 dark:text-slate-300">{{ t("region_targets_label") }} ({{ eligibility.targets.length }}):</p>
+              <div
+                v-for="item in eligibility.targets"
+                :key="item.target_path + item.kind"
+                class="flex items-center gap-2 min-w-0"
+              >
+                <span
+                  :class="[
+                    'text-[10px] font-medium px-1.5 py-0.5 rounded border shrink-0',
+                    item.status === 'patched'
+                      ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
+                      : item.status === 'unpatched'
+                      ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  ]"
+                >
+                  {{ regionStatusText(item.status) }}
+                </span>
+                <span class="font-medium text-slate-700 dark:text-slate-200 shrink-0">{{ item.label }}</span>
+                <span
+                  v-if="item.backup_path"
+                  :title="`${t('region_backup_label')}: ${item.backup_path}`"
+                  class="text-[10px] font-medium px-1.5 py-0.5 rounded border shrink-0 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                >
+                  {{ t("region_backed_up_badge") }}
+                </span>
+                <span class="font-mono text-slate-400 truncate" :title="item.backup_path ? `${item.target_path} (${t('region_backup_label')}: ${item.backup_path})` : item.target_path">
+                  {{ item.target_path }}
+                </span>
+              </div>
+            </div>
+            <div v-else-if="eligibility?.target_path" class="text-[11px] text-slate-400 space-y-1">
               <p class="font-mono truncate" :title="eligibility.target_path">
                 {{ t("region_target_label") }}: {{ eligibility.target_path }}
               </p>
