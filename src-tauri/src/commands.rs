@@ -5,7 +5,14 @@ use crate::core::controller::{
     should_heal_builtin_path, snapshot_process_identities, sync_gemini_profile_proxy,
 };
 use crate::core::diagnostics::run_diagnostics as run_diag_internal;
-use crate::core::models::{AppRuntimeState, AppSettings, DiagReport, RunStatus, TargetAppSpec, TargetOverride};
+use crate::core::models::{
+    AppRuntimeState, AppSettings, DiagReport, ProxyConfig, RunStatus, TargetAppSpec, TargetOverride,
+    UpdateSettings,
+};
+use crate::core::updater::{
+    check_github_release, current_app_version, download_and_install_update as download_update_internal,
+    should_auto_check_now, UpdateCheckResult, UpdateInstallResult, UpdateRuntimeState,
+};
 use crate::core::presets::{find_target_spec, get_effective_targets as get_effective_targets_internal};
 use crate::core::proxy::scan_local_proxy_ports as scan_ports_internal;
 use crate::core::storage::save_settings as save_settings_internal;
@@ -20,6 +27,7 @@ use tauri_plugin_autostart::ManagerExt;
 pub struct AppState {
     pub settings: Mutex<AppSettings>,
     pub sys: Mutex<System>,
+    pub updater: UpdateRuntimeState,
 }
 
 fn safe_lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -642,4 +650,101 @@ pub async fn restore_eligibility_patch(app_id: String, state: State<'_, AppState
     } else {
         Err(result.status.message)
     }
+}
+
+#[tauri::command]
+pub fn get_app_version() -> String {
+    current_app_version().to_string()
+}
+
+#[tauri::command]
+pub fn save_update_settings(
+    update: UpdateSettings,
+    state: State<'_, AppState>,
+) -> Result<UpdateSettings, String> {
+    let mut settings = safe_lock(&state.settings);
+    settings.update = update.clone();
+    save_settings_internal(&settings)?;
+    Ok(update)
+}
+
+#[tauri::command]
+pub fn should_auto_check_updates(state: State<'_, AppState>) -> bool {
+    let settings = safe_lock(&state.settings);
+    should_auto_check_now(&settings.update, chrono::Utc::now())
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    use_proxy: Option<bool>,
+    proxy_override: Option<ProxyConfig>,
+    state: State<'_, AppState>,
+) -> Result<UpdateCheckResult, String> {
+    let (proxy, effective_use_proxy) = {
+        let settings = safe_lock(&state.settings);
+        let p = proxy_override.unwrap_or_else(|| settings.proxy.clone());
+        let up = use_proxy.unwrap_or(settings.update.use_proxy);
+        (p, up)
+    };
+
+    let result = check_github_release(&proxy, effective_use_proxy).await?;
+
+    {
+        let mut settings = safe_lock(&state.settings);
+        settings.update.last_checked_at = Some(result.checked_at.clone());
+        let _ = save_settings_internal(&settings);
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: tauri::AppHandle,
+    asset_url: String,
+    asset_name: String,
+    expected_size: Option<u64>,
+    target_version: String,
+    use_proxy: Option<bool>,
+    proxy_override: Option<ProxyConfig>,
+    state: State<'_, AppState>,
+) -> Result<UpdateInstallResult, String> {
+    let (proxy, effective_use_proxy) = {
+        let settings = safe_lock(&state.settings);
+        let p = proxy_override.unwrap_or_else(|| settings.proxy.clone());
+        let up = use_proxy.unwrap_or(settings.update.use_proxy);
+        (p, up)
+    };
+
+    download_update_internal(
+        app,
+        &state.updater,
+        &proxy,
+        effective_use_proxy,
+        asset_url,
+        asset_name,
+        expected_size,
+        target_version,
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn cancel_update_download(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .updater
+        .cancel_requested
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn skip_update_version(
+    version: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut settings = safe_lock(&state.settings);
+    settings.update.skipped_version = version;
+    save_settings_internal(&settings)?;
+    Ok(())
 }

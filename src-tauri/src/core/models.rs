@@ -118,6 +118,48 @@ pub struct DiagReport {
     pub raw_summary: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateCheckFrequency {
+    Daily,
+    Weekly,
+    Monthly,
+    Manual,
+}
+
+impl Default for UpdateCheckFrequency {
+    fn default() -> Self {
+        Self::Daily
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateSettings {
+    #[serde(default)]
+    pub frequency: UpdateCheckFrequency,
+    #[serde(default = "default_true")]
+    pub use_proxy: bool,
+    #[serde(default)]
+    pub last_checked_at: Option<String>,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            frequency: UpdateCheckFrequency::Daily,
+            use_proxy: true,
+            last_checked_at: None,
+            skipped_version: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: String,
@@ -126,6 +168,8 @@ pub struct AppSettings {
     pub proxy: ProxyConfig,
     pub targets: HashMap<String, TargetOverride>,
     pub custom_apps: Vec<TargetAppSpec>,
+    #[serde(default)]
+    pub update: UpdateSettings,
 }
 
 pub fn detect_default_language() -> String {
@@ -172,6 +216,7 @@ impl Default for AppSettings {
             proxy: ProxyConfig::default(),
             targets: HashMap::new(),
             custom_apps: Vec::new(),
+            update: UpdateSettings::default(),
         }
     }
 }

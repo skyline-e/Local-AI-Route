@@ -4,6 +4,7 @@ pub mod core;
 pub mod platforms;
 
 use commands::AppState;
+use core::updater::UpdateRuntimeState;
 use core::controller::{
     ensure_stopped_before_relaunch, inspect_app_state, launch_target, refresh_processes_for_inspection,
 };
@@ -119,6 +120,7 @@ pub fn run() {
         .manage(AppState {
             settings: Mutex::new(initial_settings),
             sys: Mutex::new(initial_sys),
+            updater: UpdateRuntimeState::default(),
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
@@ -151,7 +153,14 @@ pub fn run() {
             commands::open_external_url,
             commands::get_eligibility_status,
             commands::apply_eligibility_patch,
-            commands::restore_eligibility_patch
+            commands::restore_eligibility_patch,
+            commands::get_app_version,
+            commands::save_update_settings,
+            commands::should_auto_check_updates,
+            commands::check_for_updates,
+            commands::download_and_install_update,
+            commands::cancel_update_download,
+            commands::skip_update_version
         ])
         .setup(move |app| {
             // Build Tray Menu

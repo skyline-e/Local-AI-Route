@@ -59,6 +59,78 @@ export interface DiagReport {
   raw_summary: string;
 }
 
+export type UpdateCheckFrequency = "daily" | "weekly" | "monthly" | "manual";
+
+export const UPDATE_FREQUENCY_OPTIONS: readonly {
+  id: UpdateCheckFrequency;
+  labelKey:
+    | "update_freq_daily"
+    | "update_freq_weekly"
+    | "update_freq_monthly"
+    | "update_freq_manual";
+}[] = [
+  { id: "daily", labelKey: "update_freq_daily" },
+  { id: "weekly", labelKey: "update_freq_weekly" },
+  { id: "monthly", labelKey: "update_freq_monthly" },
+  { id: "manual", labelKey: "update_freq_manual" },
+];
+
+export interface UpdateSettings {
+  frequency: UpdateCheckFrequency;
+  use_proxy: boolean;
+  last_checked_at?: string | null;
+  skipped_version?: string | null;
+}
+
+export interface ReleaseAssetInfo {
+  name: string;
+  download_url: string;
+  size: number;
+  content_type: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  tag_name: string;
+  release_name: string;
+  release_notes: string;
+  html_url: string;
+  published_at?: string | null;
+  has_update: boolean;
+  checked_via_proxy: boolean;
+  proxy_url?: string | null;
+  checked_at: string;
+  install_mode: string;
+  can_auto_update: boolean;
+  asset?: ReleaseAssetInfo | null;
+}
+
+export interface UpdateProgressEvent {
+  stage:
+    | "downloading"
+    | "verifying"
+    | "extracting"
+    | "installing"
+    | "restarting"
+    | "cancelled"
+    | "completed_dev"
+    | "manual_ready"
+    | "error";
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  speed_bytes_per_sec: number;
+  message: string;
+}
+
+export interface UpdateInstallResult {
+  restarted: boolean;
+  manual_action_required: boolean;
+  downloaded_path: string;
+  message: string;
+}
+
 export interface AppSettings {
   language: string;
   theme: "system" | "light" | "dark";
@@ -66,6 +138,7 @@ export interface AppSettings {
   proxy: ProxyConfig;
   targets: Record<string, TargetOverride>;
   custom_apps: TargetAppSpec[];
+  update?: UpdateSettings;
 }
 
 export interface QuotaWindow {
