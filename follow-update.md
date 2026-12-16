@@ -77,11 +77,11 @@
 
 ### `codex-account-switcher`（`liuzhao1225/codex-account-switcher`）
 - **仓库地址**：https://github.com/liuzhao1225/codex-account-switcher
-- **当前基准 Release**：`v0.2.3`（发布于 `2026-12-03`，对应本仓库 `2026-12-06` 同步基线）
+- **当前基准 Release**：`v0.2.5`（发布于 `2026-12-09`，已于 `2026-12-16` 同步；注：已同步共享无 Cookie/禁重定向 HTTP 连接池、1 MiB 凭据与响应流式体积上限、Windows `ERROR_SHARING_VIOLATION` 文件替换与删除重试；`v0.2.5` 其余变更为 macOS Universal DMG 打包与官网更新）
 - **本仓库关联文件**：`src-tauri/src/accounts/chatgpt.rs`、`src-tauri/src/accounts/oauth.rs`、`src/chatgptQuota.ts`、`src/components/ChatgptQuotaPanel.vue`
 
 ```text
-检查 codex-account-switcher 是否发布了新版本 <新Tag>，若有，请对比 https://github.com/liuzhao1225/codex-account-switcher 从 v0.2.3 到 <新Tag> 的 Release 变更（重点看 Release Notes、Sources/SwitcherCore 和 windows/CodexAccountSwitcher.Core），将相关修复和更新同步到本项目的 ChatGPT 模块（src-tauri/src/accounts/chatgpt.rs、oauth.rs、src/chatgptQuota.ts、src/components/ChatgptQuotaPanel.vue），并运行前后端测试验证。
+检查 codex-account-switcher 是否发布了新版本 <新Tag>，若有，请对比 https://github.com/liuzhao1225/codex-account-switcher 从 v0.2.5 到 <新Tag> 的 Release 变更（重点看 Release Notes、Sources/SwitcherCore 和 windows/CodexAccountSwitcher.Core），将相关修复和更新同步到本项目的 ChatGPT 模块（src-tauri/src/accounts/chatgpt.rs、oauth.rs、src/chatgptQuota.ts、src/components/ChatgptQuotaPanel.vue），并运行前后端测试验证。
 ```
 
 ---

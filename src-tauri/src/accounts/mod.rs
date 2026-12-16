@@ -43,12 +43,49 @@ pub fn supports_reset_login(app_id: &str) -> bool {
     ResetTarget::from_app_id(app_id).is_some()
 }
 
+pub(crate) const WINDOWS_SHARING_RETRY_ATTEMPTS: u64 = 6;
+
+pub(crate) fn is_windows_sharing_violation(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(32)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+pub(crate) fn windows_sharing_retry_delay(attempt: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(10 * (attempt + 1))
+}
+
+fn retry_io_on_windows_sharing_violation<T>(
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempt = 0u64;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e)
+                if is_windows_sharing_violation(&e)
+                    && attempt + 1 < WINDOWS_SHARING_RETRY_ATTEMPTS =>
+            {
+                std::thread::sleep(windows_sharing_retry_delay(attempt));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub(crate) fn remove_file_strict(
     path: &Path,
     cleared: &mut Vec<String>,
     failures: &mut Vec<String>,
 ) {
-    match std::fs::remove_file(path) {
+    match retry_io_on_windows_sharing_violation(|| std::fs::remove_file(path)) {
         Ok(()) => cleared.push(path.to_string_lossy().to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => failures.push(format!("{}: {}", path.display(), e)),
@@ -60,7 +97,7 @@ pub(crate) fn remove_dir_all_strict(
     cleared: &mut Vec<String>,
     failures: &mut Vec<String>,
 ) {
-    match std::fs::remove_dir_all(path) {
+    match retry_io_on_windows_sharing_violation(|| std::fs::remove_dir_all(path)) {
         Ok(()) => cleared.push(path.to_string_lossy().to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => failures.push(format!("{}: {}", path.display(), e)),

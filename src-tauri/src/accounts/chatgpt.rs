@@ -4,16 +4,19 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const CHATGPT_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CHATGPT_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CHATGPT_WHAM_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CHATGPT_SUBSCRIPTIONS_URL: &str = "https://chatgpt.com/backend-api/subscriptions";
+const CHATGPT_SUBSCRIPTION_USER_AGENT: &str = "codex-account-switcher/0.2.5";
 const MAX_CREDENTIAL_BYTES: usize = 1_048_576;
+const MAX_RESPONSE_BYTES: usize = 1_048_576;
 const FIVE_HOUR_SECONDS: i64 = 5 * 3600;
 const MINIMUM_WEEKLY_SECONDS: i64 = 6 * 24 * 3600;
 const MAXIMUM_WEEKLY_SECONDS: i64 = 8 * 24 * 3600;
@@ -34,16 +37,52 @@ pub fn get_active_auth_path() -> PathBuf {
     get_active_codex_home().join("auth.json")
 }
 
-pub fn read_current_auth_json() -> Result<String, String> {
-    let path = get_active_auth_path();
-    if !path.is_file() {
-        return Err(format!("ChatGPT/Codex active auth file not found at: {}", path.display()));
+fn open_auth_file_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("Failed to read auth.json: {}", e))?;
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
+pub(crate) fn read_auth_json_from_path(path: &Path) -> Result<String, String> {
+    let file = open_auth_file_nonblocking(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("ChatGPT/Codex active auth file not found at: {}", path.display())
+        } else {
+            format!("Failed to open auth.json: {}", e)
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect auth.json metadata: {}", e))?;
+    if !meta.is_file() {
+        return Err(format!("ChatGPT/Codex active auth path is not a regular file: {}", path.display()));
+    }
+    if meta.len() > MAX_CREDENTIAL_BYTES as u64 {
+        return Err("ChatGPT/Codex auth.json exceeds maximum allowed size (1 MiB)".into());
+    }
+
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_CREDENTIAL_BYTES));
+    file.take((MAX_CREDENTIAL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read auth.json: {}", e))?;
     if bytes.len() > MAX_CREDENTIAL_BYTES {
         return Err("ChatGPT/Codex auth.json exceeds maximum allowed size (1 MiB)".into());
     }
     String::from_utf8(bytes).map_err(|e| format!("auth.json is not valid UTF-8: {}", e))
+}
+
+pub fn read_current_auth_json() -> Result<String, String> {
+    let path = get_active_auth_path();
+    read_auth_json_from_path(&path)
 }
 
 pub fn write_auth_json_to_path(path: &Path, content: &str) -> Result<(), String> {
@@ -71,9 +110,24 @@ pub fn write_auth_json_to_path(path: &Path, content: &str) -> Result<(), String>
         let _ = std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o600));
     }
 
-    temp.persist(path)
-        .map_err(|e| format!("Failed to persist auth.json: {}", e.error))?;
-    Ok(())
+    let mut pending = temp;
+    let mut attempt = 0u64;
+    loop {
+        match pending.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if super::is_windows_sharing_violation(&err.error)
+                    && attempt + 1 < super::WINDOWS_SHARING_RETRY_ATTEMPTS =>
+            {
+                pending = err.file;
+                std::thread::sleep(super::windows_sharing_retry_delay(attempt));
+                attempt += 1;
+            }
+            Err(err) => {
+                return Err(format!("Failed to persist auth.json: {}", err.error));
+            }
+        }
+    }
 }
 
 pub fn write_auth_json(content: &str) -> Result<(), String> {
@@ -800,6 +854,71 @@ impl UsageFetchError {
     }
 }
 
+/// Shared ephemeral HTTP client pool (zero-cookie, no redirects) keyed by `(proxy_url, timeout_secs)`
+/// so concurrent multi-account quota/subscription refreshes reuse keep-alive connections.
+fn shared_chatgpt_http_client(
+    proxy: Option<&ProxyConfig>,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+    static POOL: OnceLock<Mutex<HashMap<(Option<String>, u64), reqwest::Client>>> = OnceLock::new();
+    let key = (proxy.map(|p| p.url()), timeout_secs);
+    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+
+    if let Ok(guard) = pool.lock() {
+        if let Some(client) = guard.get(&key) {
+            return Ok(client.clone());
+        }
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(ref proxy_url) = key.0 {
+        let reqwest_proxy = reqwest::Proxy::all(proxy_url)
+            .map_err(|e| format!("代理配置无效: {}", e))?;
+        builder = builder.proxy(reqwest_proxy);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("构建 HTTP 客户端失败: {}", e))?;
+
+    if let Ok(mut guard) = pool.lock() {
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
+#[derive(Debug)]
+enum BoundedReadError {
+    TooLarge,
+    Read(reqwest::Error),
+    InvalidUtf8,
+}
+
+async fn read_bounded_response_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, BoundedReadError> {
+    let mut initial_cap = 0usize;
+    if let Some(expected_len) = resp.content_length() {
+        if expected_len > max_bytes as u64 {
+            return Err(BoundedReadError::TooLarge);
+        }
+        initial_cap = (expected_len as usize).min(64 * 1024);
+    }
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(BoundedReadError::Read)? {
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err(BoundedReadError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|_| BoundedReadError::InvalidUtf8)
+}
+
 async fn fetch_wham_usage_http(
     access_token: &str,
     account_id: Option<&str>,
@@ -811,7 +930,7 @@ async fn fetch_wham_usage_http(
         ));
     }
 
-    let client = super::build_http_client(proxy, 15);
+    let client = shared_chatgpt_http_client(proxy, 15).map_err(UsageFetchError::Other)?;
     let mut req = client
         .get(CHATGPT_WHAM_USAGE_URL)
         .header(
@@ -833,8 +952,13 @@ async fn fetch_wham_usage_http(
         .map_err(|e| UsageFetchError::Other(format!("请求 ChatGPT 用量接口失败: {}", e)))?;
 
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
 
+    if status.is_redirection() {
+        return Err(UsageFetchError::ForbiddenOrBlocked(format!(
+            "ChatGPT 用量接口返回意外重定向 (HTTP {})，可能被安全拦截",
+            status.as_u16()
+        )));
+    }
     if status.as_u16() == 401 {
         return Err(UsageFetchError::Unauthorized(
             "ChatGPT 登录凭据已过期 (401)，请刷新或重新登录".into(),
@@ -857,6 +981,20 @@ async fn fetch_wham_usage_http(
         )));
     }
 
+    let body = read_bounded_response_text(resp, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|err| match err {
+            BoundedReadError::TooLarge => {
+                UsageFetchError::Other("ChatGPT 用量接口响应体积过大".into())
+            }
+            BoundedReadError::Read(e) => {
+                UsageFetchError::Other(format!("读取 ChatGPT 用量响应失败: {}", e))
+            }
+            BoundedReadError::InvalidUtf8 => {
+                UsageFetchError::ForbiddenOrBlocked("ChatGPT 用量接口返回了非 UTF-8 响应".into())
+            }
+        })?;
+
     serde_json::from_str::<Value>(&body)
         .map_err(|_| UsageFetchError::ForbiddenOrBlocked("ChatGPT 用量接口返回了非 JSON 响应（可能被 Cloudflare 拦截）".into()))
 }
@@ -870,7 +1008,7 @@ async fn fetch_live_subscription_http(
         return Err((400, "缺少有效的 account_id 或 access_token".into()));
     }
 
-    let client = super::build_http_client(proxy, 15);
+    let client = shared_chatgpt_http_client(proxy, 20).map_err(|e| (0, e))?;
     let url = format!(
         "{}?account_id={}",
         CHATGPT_SUBSCRIPTIONS_URL,
@@ -886,12 +1024,15 @@ async fn fetch_live_subscription_http(
         .header("ChatGPT-Account-ID", account_id)
         .header("OpenAI-Beta", "codex-1")
         .header("Originator", "codex-account-switcher")
-        .header(reqwest::header::USER_AGENT, "codex-account-switcher/0.2.3")
+        .header(reqwest::header::USER_AGENT, CHATGPT_SUBSCRIPTION_USER_AGENT)
         .send()
         .await
         .map_err(|e| (0, format!("订阅服务请求失败: {}", e)))?;
 
     let status = resp.status().as_u16();
+    if resp.status().is_redirection() {
+        return Err((status, format!("订阅服务返回意外重定向 ({})", status)));
+    }
     if status != 200 {
         let msg = match status {
             401 => "订阅服务需要重新登录 (401)".to_string(),
@@ -903,13 +1044,13 @@ async fn fetch_live_subscription_http(
         return Err((status, msg));
     }
 
-    let body = resp
-        .text()
+    let body = read_bounded_response_text(resp, MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| (0, format!("读取订阅响应失败: {}", e)))?;
-    if body.len() > MAX_CREDENTIAL_BYTES {
-        return Err((0, "订阅服务响应体积过大".into()));
-    }
+        .map_err(|err| match err {
+            BoundedReadError::TooLarge => (0, "订阅服务响应体积过大".into()),
+            BoundedReadError::Read(e) => (0, format!("读取订阅响应失败: {}", e)),
+            BoundedReadError::InvalidUtf8 => (0, "订阅服务返回非 UTF-8 响应".into()),
+        })?;
     let data: Value =
         serde_json::from_str(&body).map_err(|_| (0, "订阅服务返回无效 JSON".to_string()))?;
 
@@ -2239,5 +2380,94 @@ mod tests {
             "codex app-server 连接意外关闭: model catalog must contain at least one model"
         ));
         assert!(!should_retry_without_model_catalog("codex app-server 响应超时"));
+    }
+
+    #[test]
+    fn test_read_auth_json_from_path_enforces_size_limit_and_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+
+        // Missing file
+        assert!(read_auth_json_from_path(&auth_path).is_err());
+
+        // Directory rejected
+        assert!(read_auth_json_from_path(dir.path()).is_err());
+
+        // Valid write + read roundtrip + atomic overwrite
+        let payload1 = r#"{"tokens":{"access_token":"tok_1"}}"#;
+        write_auth_json_to_path(&auth_path, payload1).unwrap();
+        assert_eq!(read_auth_json_from_path(&auth_path).unwrap(), payload1);
+
+        let payload2 = r#"{"tokens":{"access_token":"tok_2"}}"#;
+        write_auth_json_to_path(&auth_path, payload2).unwrap();
+        assert_eq!(read_auth_json_from_path(&auth_path).unwrap(), payload2);
+
+        // Oversized (> 1 MiB) rejected before full read
+        let oversized = vec![b'a'; MAX_CREDENTIAL_BYTES + 1];
+        std::fs::write(&auth_path, oversized).unwrap();
+        let err = read_auth_json_from_path(&auth_path).unwrap_err();
+        assert!(err.contains("1 MiB"), "unexpected error: {}", err);
+    }
+
+    async fn spawn_mock_http_server(raw_response: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = socket.read(&mut req_buf).await;
+                let _ = socket.write_all(&raw_response).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    #[tokio::test]
+    async fn test_shared_client_blocks_redirects_and_bounded_reader_enforces_limit() {
+        let client = shared_chatgpt_http_client(None, 10).unwrap();
+
+        // 1. 302 redirect must NOT be followed
+        let redirect_url = spawn_mock_http_server(
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/never\r\nContent-Length: 0\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        let resp = client.get(&redirect_url).send().await.unwrap();
+        assert!(resp.status().is_redirection());
+        assert_eq!(resp.status().as_u16(), 302);
+
+        // 2. Content-Length exceeding max_bytes rejected immediately
+        let cl_oversized_url = spawn_mock_http_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2048\r\n\r\nhello".to_vec(),
+        )
+        .await;
+        let resp = client.get(&cl_oversized_url).send().await.unwrap();
+        assert!(matches!(
+            read_bounded_response_text(resp, 64).await,
+            Err(BoundedReadError::TooLarge)
+        ));
+
+        // 3. Chunked response exceeding max_bytes rejected during streaming
+        let chunked_oversized_url = spawn_mock_http_server(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n0123456789abcdef0123456789abcdef\r\n20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        let resp = client.get(&chunked_oversized_url).send().await.unwrap();
+        assert!(matches!(
+            read_bounded_response_text(resp, 32).await,
+            Err(BoundedReadError::TooLarge)
+        ));
+
+        // 4. Valid UTF-8 response within limit succeeds
+        let ok_url = spawn_mock_http_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"ok\":true}\n ".to_vec(),
+        )
+        .await;
+        let resp = client.get(&ok_url).send().await.unwrap();
+        let text = read_bounded_response_text(resp, 64).await.unwrap();
+        assert_eq!(text, "{\"ok\":true}\n ");
     }
 }
