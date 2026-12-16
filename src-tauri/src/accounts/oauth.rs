@@ -175,6 +175,84 @@ pub fn parse_query_params(query: &str) -> HashMap<String, String> {
     map
 }
 
+pub(crate) fn oauth_error_code(body: &str) -> &'static str {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    match parsed
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(|code| code.as_str())
+    {
+        Some("invalid_grant") => "invalid_grant",
+        Some("invalid_client") => "invalid_client",
+        Some("invalid_request") => "invalid_request",
+        Some("unauthorized_client") => "unauthorized_client",
+        Some("unsupported_grant_type") => "unsupported_grant_type",
+        Some("invalid_scope") => "invalid_scope",
+        Some("access_denied") => "access_denied",
+        Some("server_error") => "server_error",
+        Some("temporarily_unavailable") => "temporarily_unavailable",
+        _ => "unexpected_oauth_error",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AntigravityCallbackResult {
+    Code(String),
+    Declined(String),
+}
+
+/// Validates a full Antigravity OAuth callback URL against the current session's
+/// `redirect_uri` origin/path and CSRF `state` parameter. Bare codes are rejected.
+pub(crate) fn validate_antigravity_callback(
+    raw_input: &str,
+    expected_redirect_uri: &str,
+    expected_state: &str,
+) -> Result<AntigravityCallbackResult, String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return Err("请粘贴本次 Antigravity 授权的完整回调链接".into());
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| "请粘贴本次 Antigravity 授权的完整回调链接（不再支持单独粘贴授权码）".to_string())?;
+    let expected = reqwest::Url::parse(expected_redirect_uri)
+        .map_err(|_| "当前 OAuth 会话的回调地址无效".to_string())?;
+
+    if url.origin() != expected.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != expected.path()
+        || url.fragment().is_some()
+    {
+        return Err("回调链接来源或路径与本次授权不匹配，请粘贴地址栏中的完整回调链接".into());
+    }
+
+    let values = |key: &str| -> Vec<String> {
+        url.query_pairs()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+            .collect()
+    };
+
+    let states = values("state");
+    if states.len() != 1 || expected_state.is_empty() || states[0] != expected_state {
+        return Err("OAuth state 校验不匹配，请粘贴同一次授权的完整回调链接".into());
+    }
+
+    let codes = values("code");
+    let errors = values("error");
+    if codes.len() == 1 && !codes[0].trim().is_empty() && errors.is_empty() {
+        Ok(AntigravityCallbackResult::Code(
+            codes.into_iter().next().unwrap(),
+        ))
+    } else if codes.is_empty() && errors.len() == 1 {
+        Ok(AntigravityCallbackResult::Declined(
+            "OAuth 授权被拒绝或取消，请重新发起授权".into(),
+        ))
+    } else {
+        Err("回调链接缺少有效授权码或包含重复参数，请重新发起授权".into())
+    }
+}
+
 /// Extracts `(code, state)` from a full callback URL, query string, `code#state` string, or raw code.
 pub fn extract_code_and_state(raw_input: &str) -> Result<(String, Option<String>), String> {
     let trimmed = raw_input.trim();
@@ -616,7 +694,7 @@ pub async fn submit_oauth_callback(
 
     let custom_name_override = clean_custom_name(custom_name);
 
-    let (provider, effective_name, expected_state, code_verifier, redirect_uri, proxy) = {
+    let (provider, effective_name, expected_state, code_verifier, redirect_uri, proxy, prevalidated_code) = {
         let mut sess = lock_unpoisoned(&session_arc);
         if sess.status == "completed" {
             let provider = sess.provider.clone();
@@ -639,6 +717,17 @@ pub async fn submit_oauth_callback(
         if sess.status == "cancelled" {
             return Err("当前 OAuth 会话已取消，请重新发起授权".into());
         }
+        // Validate Antigravity callback URL before cancelling the local listener so
+        // a mistyped paste does not abort an in-flight browser redirect.
+        let prevalidated_code = if sess.provider == "antigravity" {
+            match validate_antigravity_callback(callback_input, &sess.redirect_uri, &sess.state) {
+                Ok(AntigravityCallbackResult::Code(code)) => Some(code),
+                Ok(AntigravityCallbackResult::Declined(err)) => return Err(err),
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
         sess.status = "exchanging".into();
         let _ = sess.cancel_tx.send(true);
         sess.custom_name = custom_name_override.clone();
@@ -649,30 +738,22 @@ pub async fn submit_oauth_callback(
             sess.code_verifier.clone(),
             sess.redirect_uri.clone(),
             sess.proxy.clone(),
+            prevalidated_code,
         )
     };
 
     let exchange_res = match provider.as_str() {
-        "antigravity" => match extract_code_and_state(callback_input) {
-            Ok((code, state_opt)) => {
-                if let Some(st) = state_opt {
-                    if !expected_state.is_empty() && st != expected_state {
-                        let mut sess = lock_unpoisoned(&session_arc);
-                        sess.status = "pending".into();
-                        return Err("OAuth state 校验不匹配，请使用同一次发起的授权链接重试".into());
-                    }
-                }
-                exchange_and_save_antigravity(
-                    &code,
-                    &code_verifier,
-                    &redirect_uri,
-                    effective_name,
-                    proxy.as_ref(),
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        },
+        "antigravity" => {
+            let code = prevalidated_code.unwrap_or_default();
+            exchange_and_save_antigravity(
+                &code,
+                &code_verifier,
+                &redirect_uri,
+                effective_name,
+                proxy.as_ref(),
+            )
+            .await
+        }
         "chatgpt" => match extract_code_and_state(callback_input) {
             Ok((code, state_opt)) => {
                 if let Some(st) = state_opt {
@@ -795,7 +876,11 @@ fn spawn_local_callback_listener(
 
             let req_str = String::from_utf8_lossy(&buf[..n]);
             let first_line = req_str.lines().next().unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("");
+            let mut req_parts = first_line.split_whitespace();
+            let method = req_parts.next().unwrap_or("");
+            let path = req_parts.next().unwrap_or("");
+            let http_ver = req_parts.next();
+            let has_extra = req_parts.next().is_some();
 
             if path.starts_with("/cancel") {
                 let _ = stream
@@ -815,7 +900,66 @@ fn spawn_local_callback_listener(
                 continue;
             }
 
-            match extract_code_and_state(path) {
+            let (sess_provider, sess_redirect_uri, sess_state) = {
+                let sess = lock_unpoisoned(&session);
+                (
+                    sess.provider.clone(),
+                    sess.redirect_uri.clone(),
+                    sess.state.clone(),
+                )
+            };
+
+            let parsed_callback: Result<(String, Option<String>), String> =
+                if sess_provider == "antigravity" {
+                    let valid_request_line = method == "GET"
+                        && matches!(http_ver, Some("HTTP/1.1" | "HTTP/1.0"))
+                        && !has_extra
+                        && path.starts_with("/oauth-callback?");
+                    if !valid_request_line {
+                        let html = build_callback_html(false, "Invalid OAuth callback request");
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        continue;
+                    }
+                    let origin_prefix = reqwest::Url::parse(&sess_redirect_uri)
+                        .ok()
+                        .map(|u| {
+                            let port = u.port_or_known_default().unwrap_or(80);
+                            format!(
+                                "{}://{}:{}",
+                                u.scheme(),
+                                u.host_str().unwrap_or("127.0.0.1"),
+                                port
+                            )
+                        })
+                        .unwrap_or_else(|| "http://127.0.0.1".to_string());
+                    let full_url = format!("{origin_prefix}{path}");
+                    match validate_antigravity_callback(&full_url, &sess_redirect_uri, &sess_state) {
+                        Ok(AntigravityCallbackResult::Code(code)) => {
+                            Ok((code, Some(sess_state.clone())))
+                        }
+                        Ok(AntigravityCallbackResult::Declined(err)) => Err(err),
+                        Err(err) => {
+                            // Ignore stray/mismatched local requests without aborting the active flow.
+                            let html = build_callback_html(false, &err);
+                            let resp = format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                html.len(),
+                                html
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            continue;
+                        }
+                    }
+                } else {
+                    extract_code_and_state(path)
+                };
+
+            match parsed_callback {
                 Ok((code, state_opt)) => {
                     let check_res = {
                         let mut sess = lock_unpoisoned(&session);
@@ -1072,8 +1216,13 @@ async fn exchange_and_save_antigravity(
         .map_err(|e| format!("Google OAuth token 交换请求失败: {}", e))?;
 
     if !resp.status().is_success() {
+        let status = resp.status();
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(format!("Google OAuth token 交换失败: {}", err_body));
+        return Err(format!(
+            "Google OAuth token 交换失败 (HTTP {}): {}",
+            status,
+            oauth_error_code(&err_body)
+        ));
     }
 
     let token_data: Value = resp
@@ -1747,5 +1896,56 @@ mod tests {
         let html = build_callback_html(false, "<script>alert('xss')</script>&\"");
         assert!(!html.contains("<script>alert"));
         assert!(html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;&amp;&quot;"));
+    }
+
+    #[test]
+    fn test_oauth_error_code_sanitizes_raw_responses() {
+        assert_eq!(
+            oauth_error_code(r#"{"error":"invalid_grant","error_description":"secret token details"}"#),
+            "invalid_grant"
+        );
+        assert_eq!(
+            oauth_error_code(r#"{"error":"access_denied"}"#),
+            "access_denied"
+        );
+        assert_eq!(
+            oauth_error_code("<html>raw server html body</html>"),
+            "unexpected_oauth_error"
+        );
+    }
+
+    #[test]
+    fn test_validate_antigravity_callback_requires_matching_url_and_state() {
+        let redirect = "http://127.0.0.1:54321/oauth-callback";
+        let valid = format!("{redirect}?code=fixture-code&state=fixture-state");
+        assert_eq!(
+            validate_antigravity_callback(&valid, redirect, "fixture-state").unwrap(),
+            AntigravityCallbackResult::Code("fixture-code".into())
+        );
+        let declined = format!("{redirect}?error=access_denied&state=fixture-state");
+        assert!(matches!(
+            validate_antigravity_callback(&declined, redirect, "fixture-state").unwrap(),
+            AntigravityCallbackResult::Declined(_)
+        ));
+        assert!(validate_antigravity_callback("fixture-code", redirect, "fixture-state").is_err());
+        assert!(validate_antigravity_callback(&valid, redirect, "wrong-state").is_err());
+        assert!(validate_antigravity_callback(
+            &format!("{redirect}?code=fixture-code"),
+            redirect,
+            "fixture-state"
+        )
+        .is_err());
+        assert!(validate_antigravity_callback(
+            "http://127.0.0.1:9999/oauth-callback?code=fixture-code&state=fixture-state",
+            redirect,
+            "fixture-state"
+        )
+        .is_err());
+        assert!(validate_antigravity_callback(
+            &format!("{redirect}?code=fixture-code&state=fixture-state#frag"),
+            redirect,
+            "fixture-state"
+        )
+        .is_err());
     }
 }

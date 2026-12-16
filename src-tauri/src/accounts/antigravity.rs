@@ -248,8 +248,13 @@ pub async fn refresh_access_token(
         .map_err(|e| format!("Failed to send token refresh request: {}", e))?;
 
     if !resp.status().is_success() {
+        let status = resp.status();
         let err_text = resp.text().await.unwrap_or_default();
-        return Err(format!("Google token refresh failed: {}", err_text));
+        return Err(format!(
+            "Google token refresh failed (HTTP {}): {}",
+            status,
+            super::oauth::oauth_error_code(&err_text)
+        ));
     }
 
     let json: Value = resp
@@ -1289,6 +1294,24 @@ const CANONICAL_MODELS: &[CanonicalModelSpec] = &[
         id: "gemini-4-argon-low",
         display_name: "Gemini 4 Argon (Low)",
         model_constant: Some("MODEL_PLACEHOLDER_M419"),
+        aliases: &[],
+    },
+    CanonicalModelSpec {
+        id: "gemini-4-neon",
+        display_name: "Gemini 4 Neon",
+        model_constant: None,
+        aliases: &[],
+    },
+    CanonicalModelSpec {
+        id: "gemini-4-neon-xhigh",
+        display_name: "Gemini 4 Neon (XHigh)",
+        model_constant: None,
+        aliases: &[],
+    },
+    CanonicalModelSpec {
+        id: "gemini-4-neon-high",
+        display_name: "Gemini 4 Neon (High)",
+        model_constant: None,
         aliases: &[],
     },
     CanonicalModelSpec {
@@ -2934,5 +2957,15 @@ mod tests {
         .unwrap();
         server.abort();
         assert!(matches!(outcome, FetchQuotaOutcome::Unauthorized(_)));
+    }
+
+    #[test]
+    fn test_resolves_gemini_4_neon_canonical_models() {
+        let (_, neon) = resolve_canonical_model("gemini-4-neon", None).unwrap();
+        assert_eq!(neon.display_name, "Gemini 4 Neon");
+        let (_, neon_high) = resolve_canonical_model("gemini-4-neon-high", None).unwrap();
+        assert_eq!(neon_high.display_name, "Gemini 4 Neon (High)");
+        let (_, neon_xhigh) = resolve_canonical_model("gemini-4-neon-xhigh", None).unwrap();
+        assert_eq!(neon_xhigh.display_name, "Gemini 4 Neon (XHigh)");
     }
 }

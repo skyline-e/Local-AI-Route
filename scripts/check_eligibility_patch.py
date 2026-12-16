@@ -14,6 +14,9 @@ ARM_FIX = b"\x23\x00\x80\x52\x03\x20\x00\x39"
 AGY_X64_ORIGINAL = re.compile(rb"\x48\x85\xc0\x0f\x84....\x80\x78\x08\x00\x0f\x85....", re.S)
 AGY_X64_PATCHED = re.compile(rb"\x48\x85\xc0\x0f\x84....\x48\x85\xc0\x90\x0f\x85....", re.S)
 AGY_X64_FIX = b"\x48\x85\xc0\x90"
+AGY_HANDLE_AUTH_X64_ORIGINAL = re.compile(rb"\x48\x85\xc9\x0f\x84....\x80\x79\x08\x00\x0f\x85....", re.S)
+AGY_HANDLE_AUTH_X64_PATCHED = re.compile(rb"\x48\x85\xc9\x0f\x84....\x48\x85\xc9\x90\x0f\x85....", re.S)
+AGY_HANDLE_AUTH_X64_FIX = b"\x48\x85\xc9\x90"
 AGY_ARM_W1_ORIGINAL = re.compile(rb"...\xb5...\xb4\x01\x20\x40\x39...\x37", re.S)
 AGY_ARM_W1_PATCHED = re.compile(rb"...\xb5...\xb4\x21\x00\x80\x52...\x37", re.S)
 AGY_ARM_W1_FIX = b"\x21\x00\x80\x52"
@@ -102,6 +105,14 @@ def check_binary():
     agy_patched = bytearray(agy_blob)
     agy_patched[agy_off + 9:agy_off + 9 + len(AGY_X64_FIX)] = AGY_X64_FIX
     assert one(AGY_X64_PATCHED, bytes(agy_patched), agy_span) == agy_off
+
+    agy_ha_gate = b"\x48\x85\xc9\x0f\x84\x10\x00\x00\x00\x80\x79\x08\x00\x0f\x85\x20\x00\x00\x00"
+    agy_ha_blob = pe(agy_ha_gate)
+    agy_ha_span = executable_range(agy_ha_blob)
+    agy_ha_off = one(AGY_HANDLE_AUTH_X64_ORIGINAL, agy_ha_blob, agy_ha_span)
+    agy_ha_patched = bytearray(agy_ha_blob)
+    agy_ha_patched[agy_ha_off + 9:agy_ha_off + 9 + len(AGY_HANDLE_AUTH_X64_FIX)] = AGY_HANDLE_AUTH_X64_FIX
+    assert one(AGY_HANDLE_AUTH_X64_PATCHED, bytes(agy_ha_patched), agy_ha_span) == agy_ha_off
 
     assert len(ASAR_CONSOLE_TARGET) == len(ASAR_CONSOLE_PATCHED)
     assert len(ASAR_WRITE_FN_TARGET) == len(ASAR_WRITE_FN_PATCHED)

@@ -23,7 +23,7 @@
 4. **agy-switch (`anglee0323/agy-switch`)**
    - Repository: https://github.com/anglee0323/agy-switch
    - License: MIT License
-   - Referenced concepts: Antigravity multi-account credential management with Windows Credential Manager (`gemini:antigravity`), CLI session tokens (`~/.gemini/antigravity-cli/antigravity-oauth-token`), Google OAuth token refresh flows, and Cloud Code model quota retrieval (`fetchAvailableModels`).
+   - Referenced concepts: Antigravity multi-account credential management with Windows Credential Manager (`gemini:antigravity`), CLI session tokens (`~/.gemini/antigravity-cli/antigravity-oauth-token`), Google OAuth PKCE & strict callback validation, OAuth error sanitization, and Cloud Code model quota retrieval (`fetchAvailableModels`, including Gemini 4 Neon).
 
 5. **codex-account-switcher (`liuzhao1225/codex-account-switcher`)**
    - Repository: https://github.com/liuzhao1225/codex-account-switcher
@@ -45,7 +45,7 @@
    - Repository: https://github.com/dalroot/antigravity-cleaner
    - Copyright (c) 2024-2026 Antigravity Cleaner Authors
    - License: Apache License 2.0
-   - Referenced concepts: Multi-target Antigravity binary and extension patching (`language_server` wildcarded x64/ARM64 signatures, `agy` CLI multi-gate signatures, flexible IDE `main.js` signature, exact-length `app.asar` Zero-Log / `write EIO` shield, VS Code extension channel-lock & re-download guard), deep V8/Partition bytecode cache cleanup, and macOS bundle quarantine clearing / ad-hoc re-signing.
+   - Referenced concepts: Multi-target Antigravity binary and extension patching (`language_server` wildcarded x64/ARM64 signatures, adaptive Go `.gopclntab` `free-tier` region bypass for Antigravity 2.40.0+, `agy` CLI multi-gate signatures including `handleAuthResult`, PE32+ CheckSum & Authenticode directory fixup, flexible IDE `main.js` signature, exact-length `app.asar` Zero-Log / `write EIO` shield, VS Code extension channel-lock & re-download guard), deep V8/Partition bytecode cache cleanup, and macOS bundle quarantine clearing / ad-hoc re-signing.
 
 ---
 

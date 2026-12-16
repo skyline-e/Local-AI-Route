@@ -102,6 +102,22 @@ pub(super) fn cli_gates() -> &'static [BinaryGate] {
                 fix_offset: 0,
             },
             BinaryGate {
+                arch: Arch::X64,
+                // agy v1.5.25+: backend.(*ServerBackend).handleAuthResult.func1
+                // test rcx,rcx ; jz rel32 ; cmp byte ptr [rcx+8],0 ; jnz rel32
+                original: Regex::new(
+                    r"(?s-u)\x48\x85\xc9\x0f\x84....\x80\x79\x08\x00\x0f\x85....",
+                )
+                .expect("cli x64 handleAuthResult original"),
+                patched: Regex::new(
+                    r"(?s-u)\x48\x85\xc9\x0f\x84....\x48\x85\xc9\x90\x0f\x85....",
+                )
+                .expect("cli x64 handleAuthResult patched"),
+                // test rcx,rcx ; nop
+                fix: &[0x48, 0x85, 0xc9, 0x90],
+                fix_offset: 9,
+            },
+            BinaryGate {
                 arch: Arch::Arm64,
                 // cbnz ... ; cbz ... ; ldrb w1,[x0,#8] ; tbnz ...
                 original: Regex::new(r"(?s-u)...\xb5...\xb4\x01\x20\x40\x39...\x37")

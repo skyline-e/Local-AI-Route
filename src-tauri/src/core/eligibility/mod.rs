@@ -9,7 +9,10 @@
 
 mod binary;
 mod discovery;
+mod freetier;
+mod gopclntab;
 mod ide;
+mod pe_checksum;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -25,10 +28,14 @@ use binary::{
     is_executable_magic, is_script_wrapper, manager_gates,
 };
 use discovery::{discover_targets, DiscoveredTarget};
+use freetier::{
+    analyze_free_tier_binary, patch_free_tier_bytes, FreeTierPatchError, FreeTierStatus,
+};
 use ide::{
     clear_ide_bytecode_cache, inspect_asar_zero_log, inspect_ide, inspect_vscode_extension,
     patch_asar_zero_log_bytes, patch_vscode_extension_bytes, replace_ide_gate,
 };
+use pe_checksum::fixup_pe_checksum;
 
 const BACKUP_SUFFIX: &str = ".larbak";
 
@@ -883,6 +890,47 @@ fn locked_status(
     }
 }
 
+fn inspect_free_tier_summary(data: &[u8], is_en: bool) -> Result<Option<PatchStatus>, String> {
+    let Ok(analyses) = analyze_free_tier_binary(data) else {
+        return Ok(None);
+    };
+    let mut has_unpatched = false;
+    let mut has_patched = false;
+    for a in &analyses {
+        match a.status {
+            FreeTierStatus::Ambiguous | FreeTierStatus::CorruptedAllowedTiers => {
+                return Err(msg(
+                    is_en,
+                    "free-tier 地区限制签名不唯一或状态异常，已拒绝修改。",
+                    "Free-tier region gate signature is ambiguous or corrupted; modification refused.",
+                ));
+            }
+            FreeTierStatus::Unpatched => has_unpatched = true,
+            FreeTierStatus::Patched => has_patched = true,
+            FreeTierStatus::PatternMissing => {}
+        }
+    }
+    if has_unpatched {
+        Ok(Some(PatchStatus::Unpatched))
+    } else if has_patched {
+        Ok(Some(PatchStatus::Patched))
+    } else {
+        Ok(None)
+    }
+}
+
+fn combine_patch_status(a: Option<PatchStatus>, b: Option<PatchStatus>) -> Option<PatchStatus> {
+    match (a, b) {
+        (Some(PatchStatus::Unpatched), _) | (_, Some(PatchStatus::Unpatched)) => {
+            Some(PatchStatus::Unpatched)
+        }
+        (Some(PatchStatus::Patched), _) | (_, Some(PatchStatus::Patched)) => {
+            Some(PatchStatus::Patched)
+        }
+        _ => None,
+    }
+}
+
 fn inspect_target_bytes(
     kind: TargetKind,
     data: &[u8],
@@ -898,12 +946,24 @@ fn inspect_target_bytes(
                 Ok(s) => s,
                 Err(err) => return (TargetInspection::Error, Some(err)),
             };
-            match inspect_binary_unique(data, &slices, manager_gates(), is_en) {
-                Ok((status, _)) => (TargetInspection::Applicable(status), None),
-                Err(BinaryInspectionErr::NotFound(err)) => {
+            let legacy_res = inspect_binary_unique(data, &slices, manager_gates(), is_en);
+            let ft_res = inspect_free_tier_summary(data, is_en);
+
+            match (legacy_res, ft_res) {
+                (Err(BinaryInspectionErr::Conflict(err)), _) | (_, Err(err)) => {
+                    (TargetInspection::Error, Some(err))
+                }
+                (Ok((legacy_st, _)), Ok(ft_opt)) => {
+                    let combined = combine_patch_status(Some(legacy_st), ft_opt)
+                        .unwrap_or(legacy_st);
+                    (TargetInspection::Applicable(combined), None)
+                }
+                (Err(BinaryInspectionErr::NotFound(_)), Ok(Some(ft_st))) => {
+                    (TargetInspection::Applicable(ft_st), None)
+                }
+                (Err(BinaryInspectionErr::NotFound(err)), Ok(None)) => {
                     (TargetInspection::NotApplicable, Some(err))
                 }
-                Err(BinaryInspectionErr::Conflict(err)) => (TargetInspection::Error, Some(err)),
             }
         }
         TargetKind::AgyCli => {
@@ -913,9 +973,14 @@ fn inspect_target_bytes(
             let Ok(slices) = executable_info(data, path_for_binary, is_en) else {
                 return (TargetInspection::NotApplicable, None);
             };
-            match inspect_binary_multi(data, &slices, cli_gates()) {
-                Some((status, _)) => (TargetInspection::Applicable(status), None),
-                None => (TargetInspection::NotApplicable, None),
+            let legacy_st = inspect_binary_multi(data, &slices, cli_gates()).map(|(st, _)| st);
+            let ft_res = inspect_free_tier_summary(data, is_en);
+            match ft_res {
+                Err(err) => (TargetInspection::Error, Some(err)),
+                Ok(ft_opt) => match combine_patch_status(legacy_st, ft_opt) {
+                    Some(st) => (TargetInspection::Applicable(st), None),
+                    None => (TargetInspection::NotApplicable, None),
+                },
             }
         }
         TargetKind::IdeMainJs => match inspect_ide(data, is_en) {
@@ -939,29 +1004,112 @@ fn build_patched_bytes(
     match kind {
         TargetKind::LanguageServer => {
             let slices = executable_info(original, path_for_binary, is_en)?;
-            let (status, sites) = inspect_binary_unique(original, &slices, manager_gates(), is_en)
-                .map_err(|e| match e {
-                    BinaryInspectionErr::NotFound(m) | BinaryInspectionErr::Conflict(m) => m,
-                })?;
-            if status == PatchStatus::Patched {
-                return Ok(original.to_vec());
+            let mut out = original.to_vec();
+            let mut changed = false;
+            let mut found_any = false;
+
+            match inspect_binary_unique(original, &slices, manager_gates(), is_en) {
+                Ok((status, sites)) => {
+                    found_any = true;
+                    if status == PatchStatus::Unpatched {
+                        out = apply_binary_sites(&out, &sites, manager_gates(), is_en)?;
+                        changed = true;
+                    }
+                }
+                Err(BinaryInspectionErr::Conflict(m)) => return Err(m),
+                Err(BinaryInspectionErr::NotFound(_)) => {}
             }
-            apply_binary_sites(original, &sites, manager_gates(), is_en)
+
+            match patch_free_tier_bytes(&out) {
+                Ok((Some(ft_out), _)) => {
+                    found_any = true;
+                    out = ft_out;
+                    changed = true;
+                }
+                Ok((None, _)) => {
+                    found_any = true;
+                }
+                Err(FreeTierPatchError::NotApplicable) => {}
+                Err(FreeTierPatchError::Conflict(err)) => {
+                    return Err(msg(
+                        is_en,
+                        "free-tier 地区限制签名不唯一或状态异常，已拒绝修改。",
+                        &format!("Free-tier region gate signature conflict ({err}); modification refused."),
+                    ));
+                }
+                Err(FreeTierPatchError::OutOfBounds(err)) => {
+                    return Err(msg(
+                        is_en,
+                        "free-tier 补丁写入范围超出文件，已拒绝修改。",
+                        &format!("Free-tier patch write out of bounds ({err}); modification refused."),
+                    ));
+                }
+            }
+
+            if !found_any {
+                return Err(msg(
+                    is_en,
+                    "未找到桌面版地区限制签名（可能是不支持的版本）。文件未修改。",
+                    "Desktop location-restriction signature not found (possibly an unsupported version). File was not modified.",
+                ));
+            }
+            if changed && out.starts_with(b"MZ") {
+                fixup_pe_checksum(&mut out);
+            }
+            Ok(out)
         }
         TargetKind::AgyCli => {
             let slices = executable_info(original, path_for_binary, is_en)?;
-            let Some((status, sites)) = inspect_binary_multi(original, &slices, cli_gates()) else {
+            let mut out = original.to_vec();
+            let mut changed = false;
+            let mut found_any = false;
+
+            if let Some((status, sites)) = inspect_binary_multi(original, &slices, cli_gates()) {
+                found_any = true;
+                if status == PatchStatus::Unpatched {
+                    let unpatched: Vec<_> = sites.into_iter().filter(|s| !s.patched).collect();
+                    out = apply_binary_sites(&out, &unpatched, cli_gates(), is_en)?;
+                    changed = true;
+                }
+            }
+
+            match patch_free_tier_bytes(&out) {
+                Ok((Some(ft_out), _)) => {
+                    found_any = true;
+                    out = ft_out;
+                    changed = true;
+                }
+                Ok((None, _)) => {
+                    found_any = true;
+                }
+                Err(FreeTierPatchError::NotApplicable) => {}
+                Err(FreeTierPatchError::Conflict(err)) => {
+                    return Err(msg(
+                        is_en,
+                        "free-tier 地区限制签名不唯一或状态异常，已拒绝修改。",
+                        &format!("Free-tier region gate signature conflict ({err}); modification refused."),
+                    ));
+                }
+                Err(FreeTierPatchError::OutOfBounds(err)) => {
+                    return Err(msg(
+                        is_en,
+                        "free-tier 补丁写入范围超出文件，已拒绝修改。",
+                        &format!("Free-tier patch write out of bounds ({err}); modification refused."),
+                    ));
+                }
+            }
+
+            if !found_any {
                 return Err(msg(
                     is_en,
                     "未找到 agy CLI 补丁签名",
                     "agy CLI patch signature not found.",
                 ));
-            };
-            if status == PatchStatus::Patched {
-                return Ok(original.to_vec());
             }
-            let unpatched: Vec<_> = sites.into_iter().filter(|s| !s.patched).collect();
-            apply_binary_sites(original, &unpatched, cli_gates(), is_en)
+            if changed && out.starts_with(b"MZ") {
+                fixup_pe_checksum(&mut out);
+            }
+            Ok(out)
         }
         TargetKind::IdeMainJs => replace_ide_gate(original, is_en),
         TargetKind::AsarZeroLog => patch_asar_zero_log_bytes(original, is_en),
@@ -1646,11 +1794,16 @@ const target = options.targetPathOverride;
     fn patches_agy_cli_multi_gate_x64_and_arm64() {
         let mut x64_code = agy_x64_gate(false);
         x64_code.extend_from_slice(&x64_gate_variant());
+        // agy v1.5.25+ handleAuthResult.func1 gate
+        x64_code.extend_from_slice(&[
+            0x48, 0x85, 0xc9, 0x0f, 0x84, 0x10, 0x00, 0x00, 0x00, 0x80, 0x79, 0x08, 0x00, 0x0f,
+            0x85, 0x20, 0x00, 0x00, 0x00,
+        ]);
         let pe = pe_with_section(&x64_code);
         let slices = executable_info(&pe, None, false).unwrap();
         let (status, sites) = inspect_binary_multi(&pe, &slices, cli_gates()).unwrap();
         assert_eq!(status, PatchStatus::Unpatched);
-        assert_eq!(sites.len(), 2);
+        assert_eq!(sites.len(), 3);
         let patched = apply_binary_sites(&pe, &sites, cli_gates(), false).unwrap();
         let (status, _) = inspect_binary_multi(&patched, &slices, cli_gates()).unwrap();
         assert_eq!(status, PatchStatus::Patched);
@@ -1763,5 +1916,128 @@ const target = options.targetPathOverride;
         let applied = apply_with_scope("antigravity-app", &exe_str, false, false).unwrap();
         assert!(applied.success);
         assert_eq!(applied.status.status, PatchStatus::Patched);
+    }
+
+    #[test]
+    fn end_to_end_gopclntab_free_tier_language_server_apply_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exe = root.join("Antigravity.exe");
+        fs::write(&exe, b"stub").unwrap();
+
+        let bin_dir = root.join("resources/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let ls = bin_dir.join("language_server_linux_x64");
+
+        // Build a synthetic ELF64 binary containing only the Antigravity 2.40.0+ .gopclntab free-tier gate
+        let text_off = 0x1000usize;
+        let text_va = 0x40_1000u64;
+        let text_size = 0x200usize;
+        let rodata_off = 0x1200usize;
+        let rodata_va = 0x40_2000u64;
+        let rodata_sz = 0x200usize;
+        let shstr_off = 0x1400usize;
+        let shstr = b"\0.text\0.rodata\0.shstrtab\0";
+        let shoff = shstr_off + ((shstr.len() + 15) & !15);
+        let mut elf = vec![0u8; shoff + 4 * 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&4u16.to_le_bytes());
+        elf[62..64].copy_from_slice(&3u16.to_le_bytes());
+        // Add PT_LOAD RX program header at offset 0x40 so legacy executable_info also parses ELF cleanly
+        elf[32..40].copy_from_slice(&0x40u64.to_le_bytes()); // e_phoff
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        elf[0x40..0x44].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[0x44..0x48].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        elf[0x48..0x50].copy_from_slice(&(text_off as u64).to_le_bytes());
+        elf[0x60..0x68].copy_from_slice(&(text_size as u64).to_le_bytes());
+
+        let fn_entry = 0x10u32;
+        let fn_off_file = text_off + fn_entry as usize;
+        elf[fn_off_file] = 0x48;
+        elf[fn_off_file + 1] = 0x39;
+        elf[fn_off_file + 2] = 0xd8;
+        elf[fn_off_file + 3] = 0x72;
+        elf[fn_off_file + 4] = 0x5b;
+        elf[fn_off_file + 0x10] = 0x49;
+        elf[fn_off_file + 0x11] = 0x83;
+        elf[fn_off_file + 0x12] = 0xf9;
+        elf[fn_off_file + 0x13] = 0x09;
+        elf[fn_off_file + 0x14] = 0x75;
+        elf[fn_off_file + 0x15] = 0x32;
+        elf[fn_off_file + 0x16] = 0x49;
+        elf[fn_off_file + 0x17] = 0xb9;
+        elf[fn_off_file + 0x18..fn_off_file + 0x20].copy_from_slice(b"free-tie");
+        elf[fn_off_file + 0x24] = 0x75;
+        elf[fn_off_file + 0x25] = 0x22;
+        elf[fn_off_file + 0x30] = 0x80;
+        elf[fn_off_file + 0x31] = 0x78;
+        elf[fn_off_file + 0x32] = 0x08;
+        elf[fn_off_file + 0x33] = 0x72;
+        elf[fn_off_file + 0x34] = 0x74;
+        elf[fn_off_file + 0x35] = 0xca;
+        elf[fn_off_file + 0x48] = 0x90;
+        elf[fn_off_file + 0x49] = 0xeb;
+        elf[fn_off_file + 0x4a] = 0xb5;
+
+        let fn_name_rel = 0x80u64;
+        let pcln_rel = 0x100u64;
+        elf[rodata_off..rodata_off + 4].copy_from_slice(&0xffff_fff1u32.to_le_bytes());
+        elf[rodata_off + 6] = 1;
+        elf[rodata_off + 7] = 8;
+        elf[rodata_off + 8..rodata_off + 16].copy_from_slice(&1u64.to_le_bytes());
+        elf[rodata_off + 24..rodata_off + 32].copy_from_slice(&text_va.to_le_bytes());
+        elf[rodata_off + 32..rodata_off + 40].copy_from_slice(&fn_name_rel.to_le_bytes());
+        elf[rodata_off + 64..rodata_off + 72].copy_from_slice(&pcln_rel.to_le_bytes());
+        let name = b"google3/authclient.checkFreeTierEligibility\0";
+        elf[rodata_off + fn_name_rel as usize..rodata_off + fn_name_rel as usize + name.len()]
+            .copy_from_slice(name);
+        let functab = rodata_off + pcln_rel as usize;
+        elf[functab..functab + 4].copy_from_slice(&fn_entry.to_le_bytes());
+        elf[functab + 4..functab + 8].copy_from_slice(&0x10u32.to_le_bytes());
+        elf[functab + 8..functab + 12].copy_from_slice(&(fn_entry + 0x80).to_le_bytes());
+        elf[functab + 0x10..functab + 0x14].copy_from_slice(&fn_entry.to_le_bytes());
+        elf[shstr_off..shstr_off + shstr.len()].copy_from_slice(shstr);
+        for (idx, name_off, addr, off, size) in [
+            (1usize, 1u32, text_va, text_off, text_size),
+            (2usize, 7u32, rodata_va, rodata_off, rodata_sz),
+        ] {
+            let p = shoff + idx * 64;
+            elf[p..p + 4].copy_from_slice(&name_off.to_le_bytes());
+            elf[p + 4..p + 8].copy_from_slice(&1u32.to_le_bytes());
+            elf[p + 16..p + 24].copy_from_slice(&addr.to_le_bytes());
+            elf[p + 24..p + 32].copy_from_slice(&(off as u64).to_le_bytes());
+            elf[p + 32..p + 40].copy_from_slice(&(size as u64).to_le_bytes());
+        }
+        let p3 = shoff + 3 * 64;
+        elf[p3..p3 + 4].copy_from_slice(&15u32.to_le_bytes());
+        elf[p3 + 4..p3 + 8].copy_from_slice(&3u32.to_le_bytes());
+        elf[p3 + 24..p3 + 32].copy_from_slice(&(shstr_off as u64).to_le_bytes());
+        elf[p3 + 32..p3 + 40].copy_from_slice(&(shstr.len() as u64).to_le_bytes());
+
+        fs::write(&ls, &elf).unwrap();
+
+        let exe_str = exe.to_string_lossy().to_string();
+        let before = inspect_with_scope("antigravity-app", &exe_str, false, false, false);
+        assert_eq!(before.status, PatchStatus::Unpatched);
+
+        let applied = apply_with_scope("antigravity-app", &exe_str, false, false).unwrap();
+        assert!(applied.success);
+        assert_eq!(applied.status.status, PatchStatus::Patched);
+        assert_eq!(fs::read(&ls).unwrap()[fn_off_file + 0x14], 0xeb);
+
+        let restored = restore_with_scope("antigravity-app", &exe_str, false, false).unwrap();
+        assert!(restored.success);
+        assert_eq!(restored.status.status, PatchStatus::Unpatched);
+        assert_eq!(fs::read(&ls).unwrap(), elf);
     }
 }
