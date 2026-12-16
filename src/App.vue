@@ -103,7 +103,7 @@ const settings = ref<AppSettings>({
   },
 });
 
-const appVersion = ref<string>("0.3.3");
+const appVersion = ref<string>("0.3.4");
 const updateCheckResult = ref<UpdateCheckResult | null>(null);
 const isCheckingUpdate = ref<boolean>(false);
 const updateCheckError = ref<string>("");
@@ -309,7 +309,7 @@ async function loadInitialData() {
   try {
     const [res, ver] = await Promise.all([
       invoke<AppSettings>("get_settings"),
-      invoke<string>("get_app_version").catch(() => "0.3.3"),
+      invoke<string>("get_app_version").catch(() => "0.3.4"),
     ]);
     appVersion.value = ver;
     if (!res.update) {
