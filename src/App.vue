@@ -138,6 +138,16 @@ const currentTarget = computed<TargetAppSpec | undefined>(() => {
   return allTargets.value.find((t) => t.id === activeNavId.value);
 });
 
+const currentTargetStatus = computed<AppRuntimeState | undefined>(() => {
+  const id = currentTarget.value?.id;
+  return id ? appStatuses.value[id] : undefined;
+});
+
+const isCurrentTargetRunning = computed<boolean>(() => {
+  const status = currentTargetStatus.value?.status;
+  return Boolean(status && status !== "stopped");
+});
+
 const isLaunchArgsCustom = computed<boolean>(() => {
   return currentTarget.value?.launch_args !== null && currentTarget.value?.launch_args !== undefined;
 });
@@ -2431,66 +2441,6 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Card: 启动参数 (Launch Arguments) -->
-          <div class="p-4 rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/50 dark:bg-slate-900/30 space-y-3">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-200">
-                <Terminal class="w-4 h-4 text-emerald-500" />
-                <span>{{ t("section_launch_args") }}</span>
-                <span
-                  :class="[
-                    'text-[10px] font-medium px-1.5 py-0.5 rounded border',
-                    isLaunchArgsCustom
-                      ? 'bg-amber-100/80 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-300/80 dark:border-amber-800'
-                      : 'bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-300/60 dark:border-slate-700',
-                  ]"
-                >
-                  {{ isLaunchArgsCustom ? t("launch_args_custom_badge") : t("launch_args_default_badge") }}
-                </span>
-              </div>
-
-              <div class="flex items-center gap-1.5">
-                <button
-                  v-if="hasLaunchArgsDraftChanges"
-                  @mousedown.prevent
-                  @click="saveTargetLaunchArgs(currentTarget)"
-                  class="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-sky-600 hover:bg-sky-700 text-white flex items-center gap-1 transition shadow-xs"
-                >
-                  <Check class="w-3 h-3" /> {{ t("btn_apply_launch_args") }}
-                </button>
-                <button
-                  v-if="isLaunchArgsCustom"
-                  @mousedown.prevent
-                  @click="resetTargetLaunchArgs(currentTarget)"
-                  class="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 flex items-center gap-1 transition shadow-xs"
-                >
-                  <RotateCw class="w-3 h-3" /> {{ t("btn_reset_default") }}
-                </button>
-              </div>
-            </div>
-
-            <textarea
-              v-model="launchArgsDraft"
-              rows="3"
-              spellcheck="false"
-              :placeholder="t('launch_args_placeholder')"
-              class="w-full text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/60 p-2.5 focus:ring-2 focus:ring-sky-500 outline-none text-slate-700 dark:text-slate-200 resize-y leading-relaxed"
-              @blur="saveTargetLaunchArgs(currentTarget)"
-            ></textarea>
-
-            <p
-              v-if="launchArgsHasUnclosedQuote"
-              class="text-[11px] text-amber-600 dark:text-amber-400 flex items-center gap-1.5"
-            >
-              <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
-              <span>{{ t("launch_args_unclosed_quote_warn") }}</span>
-            </p>
-
-            <p class="text-[11px] text-slate-400 dark:text-slate-500 leading-relaxed">
-              {{ isLaunchArgsCustom ? t("launch_args_desc_custom") : t("launch_args_desc_default") }}
-            </p>
-          </div>
-
           <!-- Card: 解除地区限制 -->
           <div
             v-if="isSupportsRegionUnlock"
@@ -3081,34 +3031,99 @@ onUnmounted(() => {
               <span>{{ t("section_process_info") }}</span>
             </div>
 
-            <div v-if="appStatuses[currentTarget.id]?.status && appStatuses[currentTarget.id]?.status !== 'stopped'" class="space-y-2.5">
+            <div v-if="isCurrentTargetRunning" class="space-y-2.5">
               <div class="grid grid-cols-2 gap-3 text-xs">
                 <div class="p-2.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200/60 dark:border-slate-700/60">
                   <span class="text-slate-400 block text-[11px] mb-1">{{ t("process_pid") }}</span>
                   <span class="font-mono font-bold text-slate-800 dark:text-slate-200">
-                    {{ appStatuses[currentTarget.id]?.pids?.join(", ") || "N/A" }}
+                    {{ currentTargetStatus?.pids?.join(", ") || "N/A" }}
                   </span>
                 </div>
                 <div class="p-2.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200/60 dark:border-slate-700/60">
                   <span class="text-slate-400 block text-[11px] mb-1">{{ t("process_matched_proxy") }}</span>
                   <span class="font-mono font-bold text-emerald-600 dark:text-emerald-400">
-                    {{ appStatuses[currentTarget.id]?.matched_proxy || "DIRECT" }}
+                    {{ currentTargetStatus?.matched_proxy || "DIRECT" }}
                   </span>
                 </div>
-              </div>
-
-              <div v-if="appStatuses[currentTarget.id]?.cmdline_preview" class="p-2.5 rounded-lg bg-slate-900 text-slate-300 font-mono text-[11px] overflow-x-auto">
-                <div class="text-[10px] text-slate-500 uppercase font-sans mb-1 flex items-center gap-1">
-                  <Terminal class="w-3 h-3" />
-                  {{ t("process_cmdline") }}
-                </div>
-                <div class="truncate select-text">{{ appStatuses[currentTarget.id]?.cmdline_preview }}</div>
               </div>
             </div>
 
             <div v-else class="text-xs text-slate-400 dark:text-slate-500 py-1 flex items-center gap-2">
               <span class="w-1.5 h-1.5 rounded-full bg-slate-300 dark:bg-slate-600"></span>
               <span>{{ t("app_stopped_idle_tip") }}</span>
+            </div>
+
+            <!-- Merged: 进程启动命令与参数 (Process Launch Command & Arguments) -->
+            <div class="border-t border-slate-200/70 dark:border-slate-700/70 pt-3 space-y-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                  <Terminal class="w-3.5 h-3.5 text-emerald-500" />
+                  <span>{{ t("process_cmdline") }}</span>
+                  <span
+                    :class="[
+                      'text-[10px] font-medium px-1.5 py-0.5 rounded border',
+                      isLaunchArgsCustom
+                        ? 'bg-amber-100/80 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-300/80 dark:border-amber-800'
+                        : 'bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-300/60 dark:border-slate-700',
+                    ]"
+                  >
+                    {{ isLaunchArgsCustom ? t("launch_args_custom_badge") : t("launch_args_default_badge") }}
+                  </span>
+                </div>
+
+                <div class="flex items-center gap-1.5">
+                  <button
+                    v-if="hasLaunchArgsDraftChanges"
+                    @mousedown.prevent
+                    @click="saveTargetLaunchArgs(currentTarget)"
+                    class="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-sky-600 hover:bg-sky-700 text-white flex items-center gap-1 transition shadow-xs"
+                  >
+                    <Check class="w-3 h-3" /> {{ t("btn_apply_launch_args") }}
+                  </button>
+                  <button
+                    v-if="isLaunchArgsCustom"
+                    @mousedown.prevent
+                    @click="resetTargetLaunchArgs(currentTarget)"
+                    class="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 flex items-center gap-1 transition shadow-xs"
+                  >
+                    <RotateCw class="w-3 h-3" /> {{ t("btn_reset_default") }}
+                  </button>
+                </div>
+              </div>
+
+              <textarea
+                v-model="launchArgsDraft"
+                rows="3"
+                spellcheck="false"
+                :placeholder="t('launch_args_placeholder')"
+                class="w-full text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/60 p-2.5 focus:ring-2 focus:ring-sky-500 outline-none text-slate-700 dark:text-slate-200 resize-y leading-relaxed"
+                @blur="saveTargetLaunchArgs(currentTarget)"
+              ></textarea>
+
+              <p
+                v-if="launchArgsHasUnclosedQuote"
+                class="text-[11px] text-amber-600 dark:text-amber-400 flex items-center gap-1.5"
+              >
+                <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
+                <span>{{ t("launch_args_unclosed_quote_warn") }}</span>
+              </p>
+
+              <p class="text-[11px] text-slate-400 dark:text-slate-500 leading-relaxed">
+                {{ isLaunchArgsCustom ? t("launch_args_desc_custom") : t("launch_args_desc_default") }}
+              </p>
+
+              <div
+                v-if="isCurrentTargetRunning && currentTargetStatus?.cmdline_preview"
+                class="p-2.5 rounded-lg bg-slate-900 text-slate-300 font-mono text-[11px]"
+              >
+                <div class="text-[10px] text-slate-500 font-sans mb-1 flex items-center gap-1">
+                  <Terminal class="w-3 h-3" />
+                  {{ t("process_cmdline_running") }}
+                </div>
+                <div class="overflow-x-auto whitespace-nowrap select-text" :title="currentTargetStatus.cmdline_preview">
+                  {{ currentTargetStatus.cmdline_preview }}
+                </div>
+              </div>
             </div>
           </div>
         </template>
