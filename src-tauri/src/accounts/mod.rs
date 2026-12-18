@@ -9,7 +9,8 @@ pub mod oauth;
 pub mod storage;
 
 use crate::core::controller::{
-    ensure_stopped_before_relaunch, force_stop_target, launch_target, ProcessIdentity,
+    ensure_stopped_before_relaunch, force_stop_target, inspect_app_state, launch_target,
+    refresh_processes_for_inspection, ProcessIdentity,
 };
 use crate::core::models::{ProxyConfig, TargetAppSpec};
 use models::{AccountProfile, AccountQuota, AccountSwitchResult, ResetLoginResult};
@@ -61,7 +62,7 @@ pub(crate) fn windows_sharing_retry_delay(attempt: u64) -> std::time::Duration {
     std::time::Duration::from_millis(10 * (attempt + 1))
 }
 
-fn retry_io_on_windows_sharing_violation<T>(
+pub(crate) fn retry_io_on_windows_sharing_violation<T>(
     mut op: impl FnMut() -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     let mut attempt = 0u64;
@@ -104,18 +105,39 @@ pub(crate) fn remove_dir_all_strict(
     }
 }
 
+pub(crate) const COOKIE_FILES: &[&str] =
+    &["Cookies", "Cookies-journal", "Cookies-wal", "Cookies-shm"];
+
 pub(crate) fn remove_chromium_cookie_files_strict(
     dir: &Path,
     cleared: &mut Vec<String>,
     failures: &mut Vec<String>,
 ) {
-    const COOKIE_FILES: &[&str] = &["Cookies", "Cookies-journal", "Cookies-wal", "Cookies-shm"];
     for base in [dir.join("Network"), dir.to_path_buf()] {
         if !base.is_dir() {
             continue;
         }
         for fname in COOKIE_FILES {
             remove_file_strict(&base.join(fname), cleared, failures);
+        }
+    }
+}
+
+fn sync_claude_cookies_to_storage(claude_dir: &Path, provider: &str, account_id: &str) {
+    let dest_dir = storage::get_account_dir(provider, account_id);
+    for f in claude::get_claude_cookie_files(claude_dir) {
+        let Some(fname) = f.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if f.is_file() {
+            if let Ok(bytes) = std::fs::read(&f) {
+                let _ = storage::save_account_data(provider, account_id, fname, &bytes);
+            }
+        } else {
+            // Remove stale WAL/SHM/cookie files so they cannot pair with a checkpointed DB later.
+            let _ = retry_io_on_windows_sharing_violation(|| {
+                std::fs::remove_file(dest_dir.join(fname))
+            });
         }
     }
 }
@@ -511,15 +533,11 @@ pub async fn import_current_account(
             let claude_dir = claude::find_claude_data_dir()
                 .ok_or_else(|| "Could not find Claude desktop data directory on this machine".to_string())?;
 
-            let cfg_path = claude_dir.join("config.json");
-            let cfg_raw = std::fs::read_to_string(&cfg_path)
-                .map_err(|e| format!("Failed to read Claude config.json: {}", e))?;
-
-            let cfg_val: serde_json::Value = serde_json::from_str(&cfg_raw)
-                .map_err(|e| format!("Failed to parse Claude config.json: {}", e))?;
+            claude::check_sign_in_keys_before_quit(&claude_dir)?;
+            let cfg_val = claude::read_config_json(&claude_dir)?;
 
             let mut auth_keys = serde_json::Map::new();
-            for k in &["oauth:tokenCache", "oauth:tokenCacheV2", "lastKnownAccountUuid"] {
+            for k in claude::AUTH_KEYS {
                 if let Some(v) = cfg_val.get(*k) {
                     auth_keys.insert(k.to_string(), v.clone());
                 }
@@ -535,15 +553,7 @@ pub async fn import_current_account(
             storage::save_account_data(provider, &account_id, "config_auth.json", auth_json_str.as_bytes())?;
 
             // Save cookies
-            for f in claude::get_claude_cookie_files(&claude_dir) {
-                if f.is_file() {
-                    if let Ok(bytes) = std::fs::read(&f) {
-                        if let Some(fname) = f.file_name().and_then(|n| n.to_str()) {
-                            let _ = storage::save_account_data(provider, &account_id, fname, &bytes);
-                        }
-                    }
-                }
-            }
+            sync_claude_cookies_to_storage(&claude_dir, provider, &account_id);
 
             let quota = claude::query_quota(&claude_dir, &auth_json_str, &account_id, proxy).await.ok();
             let email = quota.as_ref().and_then(|q| q.email.clone());
@@ -560,15 +570,7 @@ pub async fn import_current_account(
                     let existing_id = existing[pos].id.clone();
                     // Synchronize auth config and fresh cookies to existing account
                     storage::save_account_data(provider, &existing_id, "config_auth.json", auth_json_str.as_bytes())?;
-                    for f in claude::get_claude_cookie_files(&claude_dir) {
-                        if f.is_file() {
-                            if let Ok(bytes) = std::fs::read(&f) {
-                                if let Some(fname) = f.file_name().and_then(|n| n.to_str()) {
-                                    let _ = storage::save_account_data(provider, &existing_id, fname, &bytes);
-                                }
-                            }
-                        }
-                    }
+                    sync_claude_cookies_to_storage(&claude_dir, provider, &existing_id);
                     // Clean up temporary account_id files
                     let _ = storage::delete_account_files(provider, &account_id);
 
@@ -993,6 +995,12 @@ pub async fn switch_account(
         .position(|a| a.id == account_id)
         .ok_or_else(|| format!("Target account '{}' not found", account_id))?;
 
+    if provider == "claude" {
+        if let Some(claude_dir) = claude::find_claude_data_dir() {
+            claude::check_sign_in_keys_before_quit(&claude_dir)?;
+        }
+    }
+
     let had_running_processes = !pids_to_restart.is_empty();
 
     // 1. Stop running processes safely before swapping credentials
@@ -1067,77 +1075,163 @@ pub async fn switch_account(
             }
         }
         "claude" => {
-            let claude_dir = claude::find_claude_data_dir()
-                .ok_or_else(|| "Could not locate Claude data directory".to_string())?;
+            let active_id = accounts
+                .iter()
+                .find(|a| a.is_active && a.id != account_id)
+                .map(|a| a.id.clone());
+            let target_id = account_id.to_string();
+            let spec_owned = target_spec.cloned();
+            let probe_proxy = proxy.cloned().unwrap_or_default();
 
-            // Save active state of previously active account
-            if let Some(active_account) = accounts.iter().find(|a| a.is_active && a.id != account_id) {
-                let cfg_path = claude_dir.join("config.json");
-                if let Ok(cfg_raw) = std::fs::read_to_string(&cfg_path) {
-                    if let Ok(cfg_val) = serde_json::from_str::<serde_json::Value>(&cfg_raw) {
-                        let mut auth_keys = storage::read_account_data(provider, &active_account.id, "config_auth.json")
-                            .ok()
-                            .and_then(|bytes| serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).ok())
-                            .unwrap_or_default();
-                        for k in &["oauth:tokenCache", "oauth:tokenCacheV2", "lastKnownAccountUuid"] {
-                            if let Some(v) = cfg_val.get(*k) {
-                                auth_keys.insert(k.to_string(), v.clone());
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let claude_dir = claude::find_claude_data_dir()
+                    .ok_or_else(|| "Could not locate Claude data directory".to_string())?;
+
+                let is_claude_closed = || -> bool {
+                    let Some(ref spec) = spec_owned else {
+                        return true;
+                    };
+                    let mut sys = sysinfo::System::new();
+                    refresh_processes_for_inspection(&mut sys, false);
+                    inspect_app_state(&sys, spec, &probe_proxy).pids.is_empty()
+                };
+
+                let snapshot = claude::snapshot_live_files(&claude_dir)?;
+                if let Err(e) = claude::settle_journal_with_guard(&claude_dir, is_claude_closed) {
+                    if e.applied && !e.settings_changed {
+                        if let Err((re, kept)) = snapshot.restore_or_keep() {
+                            return Err(format!(
+                                "{}；且回滚 Claude 文件失败（{}），已中止且未重启 Claude。切换前备份已保留在：{}",
+                                e.message,
+                                re,
+                                kept.display()
+                            ));
+                        }
+                    }
+                    return Err(e.message);
+                }
+
+                let mut skip_restore_on_err = false;
+                let swap_res: Result<(), String> = (|| {
+                    claude::check_sign_in_keys(&claude_dir)?;
+
+                    // Re-check even when there was no config.json.journal so we do not touch
+                    // archived account files or live config if Claude was reopened.
+                    if !is_claude_closed() {
+                        skip_restore_on_err = true;
+                        return Err("切换期间检测到 Claude 被重新启动，已中止切换，请稍后重试。".into());
+                    }
+
+                    // Save active state of previously active account
+                    if let Some(ref prev_id) = active_id {
+                        if let Ok(cfg_val) = claude::read_config_json(&claude_dir) {
+                            let mut auth_keys = storage::read_account_data(provider, prev_id, "config_auth.json")
+                                .ok()
+                                .and_then(|bytes| serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).ok())
+                                .unwrap_or_default();
+                            for k in claude::AUTH_KEYS {
+                                if let Some(v) = cfg_val.get(*k) {
+                                    auth_keys.insert(k.to_string(), v.clone());
+                                }
+                            }
+                            if let Ok(ser) = serde_json::to_string_pretty(&auth_keys) {
+                                let _ = storage::save_account_data(provider, prev_id, "config_auth.json", ser.as_bytes());
                             }
                         }
-                        if let Ok(ser) = serde_json::to_string_pretty(&auth_keys) {
-                            let _ = storage::save_account_data(provider, &active_account.id, "config_auth.json", ser.as_bytes());
-                        }
+                        sync_claude_cookies_to_storage(&claude_dir, provider, prev_id);
                     }
-                }
-                for f in claude::get_claude_cookie_files(&claude_dir) {
-                    if f.is_file() {
-                        if let Ok(bytes) = std::fs::read(&f) {
-                            if let Some(fname) = f.file_name().and_then(|n| n.to_str()) {
-                                let _ = storage::save_account_data(provider, &active_account.id, fname, &bytes);
+
+                    // Restore target auth config
+                    let target_auth_data = storage::read_account_data(provider, &target_id, "config_auth.json")?;
+                    let target_auth_val: serde_json::Value = serde_json::from_slice(&target_auth_data)
+                        .map_err(|e| format!("Failed to parse target Claude config: {}", e))?;
+
+                    let cfg_path = claude_dir.join("config.json");
+                    let mut main_cfg: serde_json::Value = if cfg_path.is_file() {
+                        claude::read_config_json(&claude_dir)?
+                    } else {
+                        serde_json::json!({})
+                    };
+
+                    let Some(main_obj) = main_cfg.as_object_mut() else {
+                        return Err(format!("Claude config.json is not a JSON object: {}", cfg_path.display()));
+                    };
+                    for k in claude::AUTH_KEYS {
+                        main_obj.remove(*k);
+                    }
+                    if let Some(target_obj) = target_auth_val.as_object() {
+                        for (k, v) in target_obj {
+                            if !k.starts_with("oauth_") {
+                                main_obj.insert(k.clone(), v.clone());
                             }
                         }
                     }
-                }
-            }
 
-            // Restore target auth config
-            let target_auth_data = storage::read_account_data(provider, account_id, "config_auth.json")?;
-            let target_auth_val: serde_json::Value = serde_json::from_slice(&target_auth_data)
-                .map_err(|e| format!("Failed to parse target Claude config: {}", e))?;
+                    if !is_claude_closed() {
+                        skip_restore_on_err = true;
+                        return Err("切换期间检测到 Claude 被重新启动，已中止写入，请稍后重试。".into());
+                    }
 
-            let cfg_path = claude_dir.join("config.json");
-            let mut main_cfg: serde_json::Value = if cfg_path.is_file() {
-                let raw = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-                serde_json::from_str(&raw).unwrap_or(serde_json::json!({}))
-            } else {
-                serde_json::json!({})
-            };
+                    let new_cfg_str = serde_json::to_string_pretty(&main_cfg).map_err(|e| e.to_string())?;
+                    claude::write_file_atomic(&cfg_path, new_cfg_str.as_bytes())?;
 
-            if let Some(main_obj) = main_cfg.as_object_mut() {
-                if let Some(target_obj) = target_auth_val.as_object() {
-                    for (k, v) in target_obj {
-                        if !k.starts_with("oauth_") {
-                            main_obj.insert(k.clone(), v.clone());
+                    // Restore cookies (including SQLite WAL files)
+                    let acct_dir = storage::get_account_dir(provider, &target_id);
+                    let mut cookie_target_dirs = Vec::new();
+                    let net_dir = claude_dir.join("Network");
+                    if net_dir.is_dir() {
+                        cookie_target_dirs.push(net_dir);
+                    }
+                    if claude_dir.is_dir() {
+                        cookie_target_dirs.push(claude_dir.clone());
+                    }
+                    for cookie_name in COOKIE_FILES {
+                        let saved_file = acct_dir.join(cookie_name);
+                        if saved_file.is_file() {
+                            for target_dir in &cookie_target_dirs {
+                                let dest = target_dir.join(cookie_name);
+                                retry_io_on_windows_sharing_violation(|| {
+                                    std::fs::copy(&saved_file, &dest).map(|_| ())
+                                })
+                                .map_err(|e| format!("Failed to restore {}: {}", dest.display(), e))?;
+                            }
+                        } else {
+                            for target_dir in &cookie_target_dirs {
+                                let dest = target_dir.join(cookie_name);
+                                match retry_io_on_windows_sharing_violation(|| std::fs::remove_file(&dest)) {
+                                    Ok(()) => {}
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(e) => {
+                                        return Err(format!(
+                                            "Failed to remove stale cookie {}: {}",
+                                            dest.display(),
+                                            e
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-            }
+                    Ok(())
+                })();
 
-            let new_cfg_str = serde_json::to_string_pretty(&main_cfg).map_err(|e| e.to_string())?;
-            std::fs::write(&cfg_path, new_cfg_str).map_err(|e| format!("Failed to write Claude config.json: {}", e))?;
-
-            // Restore cookies (including SQLite WAL files)
-            let acct_dir = storage::get_account_dir(provider, account_id);
-            for cookie_name in &["Cookies", "Cookies-journal", "Cookies-wal", "Cookies-shm"] {
-                let saved_file = acct_dir.join(cookie_name);
-                if saved_file.is_file() {
-                    for target_dir in &[claude_dir.join("Network"), claude_dir.clone()] {
-                        if target_dir.is_dir() {
-                            let _ = std::fs::copy(&saved_file, target_dir.join(cookie_name));
+                if let Err(err) = swap_res {
+                    if !skip_restore_on_err {
+                        if let Err((re, kept)) = snapshot.restore_or_keep() {
+                            return Err(format!(
+                                "{}；且回滚 Claude 文件失败（{}），已中止且未重启 Claude。切换前备份已保留在：{}",
+                                err,
+                                re,
+                                kept.display()
+                            ));
                         }
                     }
+                    return Err(err);
                 }
-            }
+                Ok(())
+            })
+            .await
+            .map_err(|e| format!("Claude account switch task failed: {}", e))??;
         }
         "factory" => {
             // Save active files of previously active account only if live ~/.factory still belongs to it

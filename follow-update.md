@@ -11,11 +11,11 @@
 
 ### `Local-Route-Launcher`（`oliver804/Local-Route-Launcher`）
 - **仓库地址**：https://github.com/oliver804/Local-Route-Launcher
-- **当前基准 Release**：`v1.4.4`（发布于 `2026-11-26`，对应本仓库 `controller.rs` 最近更新 `2026-11-30`；`2026-12-06` 检查时最新 Release 为 `v1.5.1`）
+- **当前基准 Release**：`v1.5.2`（发布于 `2026-12-07`，已于 `2026-12-18` 核验推进；注：`v1.5.0`–`v1.5.2` 仅涉及 SSH/GOST 远程代理部署、macOS 主窗口启动恢复及目标应用更新徽标缓存，核心代理注入、隧道探测与路径脱敏无变更，无需同步代码）
 - **本仓库关联文件**：`src-tauri/src/core/proxy.rs`、`src-tauri/src/core/controller.rs`、`src-tauri/src/core/diagnostics.rs`
 
 ```text
-检查 Local-Route-Launcher 是否发布了新版本 <新Tag>，若有，请对比 https://github.com/oliver804/Local-Route-Launcher 从 v1.4.4 到 <新Tag> 的 Release 变更（重点看 Release Notes、Chromium 代理参数注入、无鉴权隧道探测、进程树 TCP 快照与路径脱敏策略），将相关修复和更新同步到本项目的核心代理与诊断模块（src-tauri/src/core/proxy.rs、controller.rs、diagnostics.rs），并运行前后端测试验证。
+检查 Local-Route-Launcher 是否发布了新版本 <新Tag>，若有，请对比 https://github.com/oliver804/Local-Route-Launcher 从 v1.5.2 到 <新Tag> 的 Release 变更（重点看 Release Notes、Chromium 代理参数注入、无鉴权隧道探测、进程树 TCP 快照与路径脱敏策略），将相关修复和更新同步到本项目的核心代理与诊断模块（src-tauri/src/core/proxy.rs、controller.rs、diagnostics.rs），并运行前后端测试验证。
 ```
 
 ---
@@ -55,16 +55,16 @@
 
 ### 3.1 账号切换与配额：`claude-account-switcher`（`SnlperStripes/claude-account-switcher`）
 - **仓库地址**：https://github.com/SnlperStripes/claude-account-switcher
-- **当前基准 Release**：`v0.5.2`（发布于 `2026-11-20`，对应本仓库 `claude.rs` 最近更新 `2026-11-22`；`2026-12-06` 检查时最新 Release 为 `v0.7.0`）
+- **当前基准 Release**：`v0.7.1`（发布于 `2026-12-09`，已于 `2026-12-18` 同步；注：已同步 `/api/oauth/usage` 空 `utilization` 跳过与数字型 `resets_at` 解析、`config.json.journal` 结算与 UTF-8 BOM 剥离、切换原子写与快照回滚、未知 `oauth:tokenCache*` 键前置拦截，以及 `tokenCacheV2` 过期与已退出登录/401 区分；跳过桌面通知、Scoop/winget、自动切换冷却、CLI `-status` 锁与 WSL 命名互斥锁单实例；macOS Bundle ID 识别与温和退出 `#92`/`#93` 暂缓）
 - **本仓库关联文件**：`src-tauri/src/accounts/claude.rs`、`src-tauri/src/accounts/crypto.rs`、`src-tauri/src/accounts/mod.rs`
 
 ```text
-检查 claude-account-switcher 是否发布了新版本 <新Tag>，若有，请对比 https://github.com/SnlperStripes/claude-account-switcher 从 v0.5.2 到 <新Tag> 的 Release 变更（重点看 Release Notes、Claude Desktop 多账号隔离、DPAPI + AES-256-GCM tokenCacheV2 加解密、Network Cookies 备份还原及 /api/oauth/usage 用量查询），将相关修复和更新同步到本项目的 Claude 账号模块（src-tauri/src/accounts/claude.rs、crypto.rs、mod.rs），并运行前后端测试验证。
+检查 claude-account-switcher 是否发布了新版本 <新Tag>，若有，请对比 https://github.com/SnlperStripes/claude-account-switcher 从 v0.7.1 到 <新Tag> 的 Release 变更（重点看 Release Notes、Claude Desktop 多账号隔离、DPAPI + AES-256-GCM tokenCacheV2 加解密、Network Cookies 备份还原及 /api/oauth/usage 用量查询），将相关修复和更新同步到本项目的 Claude 账号模块（src-tauri/src/accounts/claude.rs、crypto.rs、mod.rs），并运行前后端测试验证。
 ```
 
 ### 3.2 Windows 多渠道发现与单实例启动：`claude-desktop-windows-proxy-launcher`（`king-sheol/claude-desktop-windows-proxy-launcher`）
 - **仓库地址**：https://github.com/king-sheol/claude-desktop-windows-proxy-launcher
-- **当前基准 Release**：`v0.1.0`（发布于 `2026-06-17`，当前唯一 Release）
+- **当前基准 Release**：`v0.1.0`（发布于 `2026-06-17`，`2026-12-18` 检查时仍为唯一 Release）
 - **本仓库关联文件**：`src-tauri/src/platforms/windows.rs`、`src-tauri/src/core/controller.rs`
 
 ```text
