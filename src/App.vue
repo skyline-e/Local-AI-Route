@@ -16,7 +16,6 @@ import {
   OAuthPollResponse,
   EligibilityStatus,
   UpdateCheckFrequency,
-  UPDATE_FREQUENCY_OPTIONS,
   UpdateCheckResult,
   UpdateInstallResult,
   UpdateProgressEvent,
@@ -38,6 +37,8 @@ import {
 } from "./chatgptQuota";
 import ChatgptQuotaPanel from "./components/ChatgptQuotaPanel.vue";
 import UpdateModal from "./components/UpdateModal.vue";
+import UpdateBanner from "./components/UpdateBanner.vue";
+import UpdateSidebarCard from "./components/UpdateSidebarCard.vue";
 import {
   ShieldCheck,
   ShieldOff,
@@ -79,7 +80,6 @@ import {
   LogOut,
   Pencil,
   Upload,
-  Download,
   ArrowUpCircle,
 } from "lucide-vue-next";
 
@@ -112,6 +112,7 @@ const isDownloadingUpdate = ref<boolean>(false);
 const updateProgress = ref<UpdateProgressEvent | null>(null);
 const updateDownloadError = ref<string>("");
 const updateInstallMessage = ref<string>("");
+const updateBannerDismissed = ref<boolean>(false);
 let unlistenUpdateProgress: UnlistenFn | null = null;
 let updateAutoCheckTimer: number | null = null;
 let startupUpdateTimer: number | null = null;
@@ -1492,6 +1493,28 @@ function closeUpdateModal() {
   }
 }
 
+const hasActiveNewUpdate = computed<boolean>(() => {
+  const res = updateCheckResult.value;
+  if (!res || !res.has_update) return false;
+  return settings.value.update?.skipped_version !== res.latest_version;
+});
+
+const showProminentUpdateBanner = computed<boolean>(() => {
+  return (
+    isDownloadingUpdate.value ||
+    updateProgress.value !== null ||
+    Boolean(updateDownloadError.value) ||
+    Boolean(updateCheckResult.value?.has_update && !updateBannerDismissed.value)
+  );
+});
+
+function dismissUpdateBanner() {
+  if (isDownloadingUpdate.value) return;
+  updateBannerDismissed.value = true;
+  updateDownloadError.value = "";
+  updateProgress.value = null;
+}
+
 function ensureUpdateSettings(): UpdateSettings {
   if (!settings.value.update) {
     settings.value.update = {
@@ -1603,11 +1626,14 @@ async function handleCheckForUpdates(silent = false) {
     if (res.has_update) {
       const isSkipped = updateCfg.skipped_version === res.latest_version;
       if (!silent) {
+        updateBannerDismissed.value = false;
         showToast(`${t("update_toast_found")} v${res.latest_version}`, "success");
         updateModalOpen.value = true;
       } else if (!isSkipped) {
+        updateBannerDismissed.value = false;
         showToast(`${t("update_toast_found")} v${res.latest_version}`, "info");
-        updateModalOpen.value = true;
+      } else {
+        updateBannerDismissed.value = true;
       }
     } else if (!silent) {
       showToast(`${t("update_toast_latest")} (v${res.current_version})`, "success");
@@ -1650,6 +1676,7 @@ async function handleDownloadAndUpdate() {
     }
   }
 
+  updateBannerDismissed.value = false;
   isDownloadingUpdate.value = true;
   updateDownloadError.value = "";
   updateInstallMessage.value = "";
@@ -1703,6 +1730,7 @@ async function handleSkipUpdateVersion() {
   try {
     await invoke("skip_update_version", { version: ver });
     ensureUpdateSettings().skipped_version = ver;
+    updateBannerDismissed.value = true;
     updateModalOpen.value = false;
     showToast(t("update_toast_skipped"), "info");
   } catch (err) {
@@ -1807,24 +1835,41 @@ onUnmounted(() => {
             <button
               @click="updateModalOpen = true"
               class="text-[10px] px-2 py-0.5 rounded-full bg-sky-100 text-sky-700 hover:bg-sky-200 dark:bg-sky-900/50 dark:text-sky-300 dark:hover:bg-sky-900 font-mono transition cursor-pointer"
-              :title="t('update_btn_check')"
+              :title="t('update_modal_title')"
             >
               v{{ appVersion }}
-            </button>
-            <button
-              v-if="updateCheckResult?.has_update"
-              @click="updateModalOpen = true"
-              class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 hover:bg-emerald-200 dark:bg-emerald-900/50 dark:text-emerald-300 dark:hover:bg-emerald-900 font-semibold flex items-center gap-1 transition animate-pulse cursor-pointer"
-            >
-              <ArrowUpCircle class="w-3 h-3" />
-              <span>{{ t("update_new_badge") }} v{{ updateCheckResult.latest_version }}</span>
             </button>
           </h1>
           <p class="text-[11px] text-slate-500 dark:text-slate-400 leading-tight">{{ t("app_subtitle") }}</p>
         </div>
       </div>
 
-      <div class="flex items-center gap-2.5">
+      <div class="flex items-center gap-2.5 shrink-0">
+        <!-- Always-Visible Update Status / Entry Button -->
+        <button
+          @click="updateModalOpen = true"
+          :class="[
+            'px-2.5 py-1 text-xs font-medium rounded-lg border transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap',
+            isDownloadingUpdate
+              ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+              : hasActiveNewUpdate
+                ? 'border-emerald-400 dark:border-emerald-600 bg-emerald-500 text-white hover:bg-emerald-600 shadow-sm shadow-emerald-500/25'
+                : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-700/50 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300'
+          ]"
+          :title="t('update_modal_title')"
+        >
+          <RotateCw v-if="isCheckingUpdate || isDownloadingUpdate" class="w-3.5 h-3.5 animate-spin" />
+          <ArrowUpCircle v-else class="w-3.5 h-3.5" />
+          <span v-if="isDownloadingUpdate" class="font-mono">
+            {{ (updateProgress?.percent || 0).toFixed(0) }}%
+          </span>
+          <span v-else-if="isCheckingUpdate">{{ t("update_btn_checking") }}</span>
+          <span v-else-if="hasActiveNewUpdate && updateCheckResult">
+            {{ t("update_new_badge") }} v{{ updateCheckResult.latest_version }}
+          </span>
+          <span v-else>{{ t("update_btn_settings") }}</span>
+        </button>
+
         <!-- Autostart Toggle -->
         <label class="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-700/50 hover:bg-slate-100 dark:hover:bg-slate-700 transition">
           <input
@@ -1871,6 +1916,25 @@ onUnmounted(() => {
         </div>
       </div>
     </header>
+
+    <!-- Prominent Update Alert / Real-time Progress Banner (Always visible outside tabs) -->
+    <UpdateBanner
+      :visible="showProminentUpdateBanner"
+      :app-version="appVersion"
+      :use-proxy="settings.update?.use_proxy ?? true"
+      :check-result="updateCheckResult"
+      :is-downloading="isDownloadingUpdate"
+      :progress="updateProgress"
+      :progress-stage-label="getUpdateStageLabel(updateProgress?.stage)"
+      :download-error="updateDownloadError"
+      :format-bytes="formatBytes"
+      @download="handleDownloadAndUpdate()"
+      @cancel="handleCancelUpdateDownload"
+      @open-details="updateModalOpen = true"
+      @open-release="openReleasePage"
+      @skip="handleSkipUpdateVersion"
+      @dismiss="dismissUpdateBanner"
+    />
 
     <!-- Main Body: Split Left Sidebar & Right Detail Area -->
     <div class="flex-1 flex gap-4 overflow-hidden min-h-0">
@@ -1998,8 +2062,8 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- Bottom Add Custom App Button -->
-        <div class="pt-3 border-t border-slate-100 dark:border-slate-700/60 mt-2 shrink-0">
+        <!-- Bottom Add Custom App Button & Always-Visible Auto-Update Panel -->
+        <div class="pt-3 border-t border-slate-100 dark:border-slate-700/60 mt-2 shrink-0 space-y-2.5">
           <button
             @click="addModalOpen = true"
             class="w-full py-2 px-3 text-xs font-medium text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 rounded-lg flex items-center justify-center gap-1.5 border border-dashed border-sky-300 dark:border-sky-800 transition"
@@ -2007,6 +2071,24 @@ onUnmounted(() => {
             <Plus class="w-3.5 h-3.5" />
             <span>{{ t("add_custom_app") }}</span>
           </button>
+
+          <!-- Compact Always-Visible GitHub Auto-Update Control -->
+          <UpdateSidebarCard
+            :frequency="settings.update?.frequency || 'daily'"
+            :use-proxy="settings.update?.use_proxy ?? true"
+            :proxy-url-preview="currentProxyUrlPreview"
+            :last-checked-at="settings.update?.last_checked_at"
+            :check-result="updateCheckResult"
+            :has-active-new-update="hasActiveNewUpdate"
+            :is-checking="isCheckingUpdate"
+            :is-downloading="isDownloadingUpdate"
+            :progress="updateProgress"
+            :check-error="updateCheckError"
+            @open-details="updateModalOpen = true"
+            @check="handleCheckForUpdates(false)"
+            @set-frequency="setUpdateFrequency"
+            @toggle-proxy="toggleUpdateUseProxy"
+          />
         </div>
       </aside>
 
@@ -2120,155 +2202,6 @@ onUnmounted(() => {
                 class="w-full text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 p-2.5 focus:ring-2 focus:ring-sky-500 outline-none"
               ></textarea>
               <p class="text-[11px] text-slate-400">{{ t("no_proxy_tip") }}</p>
-            </div>
-          </div>
-
-          <!-- GitHub Version Update & Schedule Card -->
-          <div class="border-t border-slate-100 dark:border-slate-700/40 pt-4">
-            <div class="rounded-xl border border-slate-200/80 dark:border-slate-700/70 bg-slate-50/70 dark:bg-slate-900/40 p-4 space-y-3.5">
-              <div class="flex flex-wrap items-center justify-between gap-3">
-                <div class="flex items-center gap-2.5">
-                  <div class="w-8 h-8 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
-                    <ArrowUpCircle class="w-4 h-4" />
-                  </div>
-                  <div>
-                    <div class="flex items-center gap-2">
-                      <h3 class="text-xs font-bold text-slate-900 dark:text-white">{{ t("section_app_update") }}</h3>
-                      <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-700 text-slate-600 dark:text-slate-300">
-                        v{{ appVersion }}
-                      </span>
-                      <span
-                        v-if="updateCheckResult?.has_update"
-                        class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300"
-                      >
-                        {{ t("update_new_version_found") }} v{{ updateCheckResult.latest_version }}
-                      </span>
-                      <span
-                        v-else-if="updateCheckResult && !updateCheckResult.has_update"
-                        class="text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-                      >
-                        {{ t("update_up_to_date") }}
-                      </span>
-                    </div>
-                    <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{{ t("section_app_update_desc") }}</p>
-                  </div>
-                </div>
-
-                <div class="flex items-center gap-2">
-                  <button
-                    @click="handleCheckForUpdates(false)"
-                    :disabled="isCheckingUpdate || isDownloadingUpdate"
-                    class="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition flex items-center gap-1.5 disabled:opacity-50"
-                  >
-                    <RotateCw :class="['w-3.5 h-3.5', isCheckingUpdate ? 'animate-spin' : '']" />
-                    <span>{{ isCheckingUpdate ? t("update_btn_checking") : t("update_btn_check") }}</span>
-                  </button>
-                  <button
-                    v-if="updateCheckResult?.has_update && updateCheckResult.asset && !isDownloadingUpdate"
-                    @click="updateModalOpen = true; handleDownloadAndUpdate()"
-                    class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition flex items-center gap-1.5"
-                  >
-                    <Download class="w-3.5 h-3.5" />
-                    <span>{{ t("update_btn_download") }}</span>
-                  </button>
-                  <button
-                    v-if="updateCheckResult?.has_update"
-                    @click="updateModalOpen = true"
-                    class="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-sky-200 dark:border-sky-800 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 transition"
-                  >
-                    {{ t("update_release_notes") }}
-                  </button>
-                </div>
-              </div>
-
-              <!-- Frequency & Proxy Settings Row -->
-              <div class="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-slate-200/70 dark:border-slate-700/50">
-                <div class="flex items-center gap-2 flex-wrap">
-                  <span class="text-xs font-medium text-slate-600 dark:text-slate-300">{{ t("update_check_frequency") }}:</span>
-                  <div class="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-0.5">
-                    <button
-                      v-for="opt in UPDATE_FREQUENCY_OPTIONS"
-                      :key="opt.id"
-                      @click="setUpdateFrequency(opt.id)"
-                      :class="[
-                        'px-2.5 py-1 text-[11px] font-medium rounded-md transition',
-                        (settings.update?.frequency || 'daily') === opt.id
-                          ? 'bg-sky-600 text-white shadow-xs'
-                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700/60'
-                      ]"
-                    >
-                      {{ t(opt.labelKey) }}
-                    </button>
-                  </div>
-                </div>
-
-                <label class="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    :checked="settings.update?.use_proxy ?? true"
-                    @change="toggleUpdateUseProxy"
-                    class="rounded text-sky-600 focus:ring-sky-500 border-slate-300 dark:border-slate-600 dark:bg-slate-700 w-3.5 h-3.5 cursor-pointer"
-                  />
-                  <span>{{ t("update_use_proxy") }}</span>
-                  <span v-if="settings.update?.use_proxy ?? true" class="text-[11px] font-mono text-sky-600 dark:text-sky-400">
-                    ({{ currentProxyUrlPreview }})
-                  </span>
-                </label>
-              </div>
-
-              <!-- Last Checked & Inline Progress -->
-              <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                <div class="flex items-center gap-1.5">
-                  <Clock class="w-3 h-3" />
-                  <span>{{ t("update_last_checked") }}: {{ formatUpdateTimestamp(settings.update?.last_checked_at) }}</span>
-                </div>
-                <button
-                  v-if="updateCheckResult"
-                  @click="openReleasePage"
-                  class="text-sky-600 dark:text-sky-400 hover:underline flex items-center gap-1"
-                >
-                  <span>{{ t("update_btn_view_release") }}</span>
-                  <ExternalLink class="w-3 h-3" />
-                </button>
-              </div>
-
-              <!-- Inline Download Progress -->
-              <div v-if="isDownloadingUpdate || updateProgress" class="space-y-1.5 pt-1">
-                <div class="flex items-center justify-between text-[11px]">
-                  <span class="font-medium text-slate-700 dark:text-slate-200">{{ getUpdateStageLabel(updateProgress?.stage) }}</span>
-                  <div class="flex items-center gap-2 font-mono text-slate-500 dark:text-slate-400">
-                    <span v-if="updateProgress && updateProgress.total_bytes > 0">
-                      {{ formatBytes(updateProgress.downloaded_bytes) }} / {{ formatBytes(updateProgress.total_bytes) }}
-                    </span>
-                    <span v-if="updateProgress && updateProgress.speed_bytes_per_sec > 0">
-                      ({{ formatBytes(updateProgress.speed_bytes_per_sec) }}/s)
-                    </span>
-                    <span v-if="updateProgress">{{ updateProgress.percent.toFixed(0) }}%</span>
-                  </div>
-                </div>
-                <div class="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
-                  <div
-                    class="h-full bg-emerald-500 transition-all duration-150"
-                    :style="{ width: `${Math.min(100, Math.max(0, updateProgress?.percent || 0))}%` }"
-                  ></div>
-                </div>
-                <div v-if="isDownloadingUpdate" class="flex justify-end">
-                  <button
-                    @click="handleCancelUpdateDownload"
-                    class="text-[11px] text-rose-600 dark:text-rose-400 hover:underline font-medium"
-                  >
-                    {{ t("update_btn_cancel_download") }}
-                  </button>
-                </div>
-              </div>
-
-              <div
-                v-if="updateCheckError || updateDownloadError"
-                class="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs flex items-start gap-2"
-              >
-                <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
-                <span class="break-words">{{ updateDownloadError || updateCheckError }}</span>
-              </div>
             </div>
           </div>
         </template>
