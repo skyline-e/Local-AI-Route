@@ -12,7 +12,7 @@ for ARCH in arm64 x86_64; do
   INFO="$(codesign -dv --arch="$ARCH" --verbose=4 "$APP" 2>&1)"
   echo "$INFO"
   grep -Fxq "Identifier=$EXPECTED_ID" <<<"$INFO"
-  grep -Fq "Sealed Resources=" <<<"$INFO"
-  ! grep -Fxq "Sealed Resources=none" <<<"$INFO"
+  grep -Eq '^Sealed Resources version=[0-9]+' <<<"$INFO"
+  ! grep -Fq "Sealed Resources=none" <<<"$INFO"
   ! grep -Fq "linker-signed" <<<"$INFO"
 done
