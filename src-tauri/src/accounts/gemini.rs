@@ -1,33 +1,10 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn candidate_gemini_profile_dirs() -> Vec<PathBuf> {
-    let mut dirs_list = Vec::new();
-    if let Some(config_dir) = dirs::config_dir() {
-        for sub in &["gemini", "Gemini", "Google/Gemini", "google-gemini"] {
-            let p = config_dir.join(sub);
-            if p.is_dir() {
-                dirs_list.push(p);
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let local_p = Path::new(&local);
-        for sub in &[
-            "Google/Gemini/User Data",
-            "Gemini/User Data",
-            "google-gemini",
-        ] {
-            let p = local_p.join(sub);
-            if p.is_dir() && !dirs_list.contains(&p) {
-                dirs_list.push(p);
-            }
-        }
-    }
-
-    dirs_list
+// Reuses controller's canonical Gemini profile roots; `clear_profile_dir_collect` only removes
+// Cookies / Local Storage / Session Storage and preserves `Preferences` and `Config/sys_preferences.json`.
+fn candidate_gemini_profile_dirs() -> Vec<std::path::PathBuf> {
+    crate::core::controller::candidate_gemini_profile_roots()
 }
 
 fn clear_profile_dir_collect(

@@ -98,6 +98,8 @@ pub struct AppRuntimeState {
     pub exe_path: String,
     pub matched_proxy: String,
     pub cmdline_preview: String,
+    #[serde(default)]
+    pub native_proxy_unsupported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

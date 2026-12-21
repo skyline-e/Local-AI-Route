@@ -4,7 +4,7 @@ use super::proxy::{build_proxy_env_vars, format_chromium_bypass_list};
 use super::proxy::PROXY_ENV_KEYS;
 use crate::platforms::{force_kill_pid, is_protected_pid, request_graceful_close};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(any(not(target_os = "macos"), test))]
 use std::process::Command;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
@@ -82,7 +82,7 @@ fn normalize_proxy_authority(proxy_arg: &str) -> String {
     without_scheme.trim_end_matches('/').to_string()
 }
 
-fn proxy_arg_matches_authority(detected: &str, expected_auth: &str) -> bool {
+pub(crate) fn proxy_arg_matches_authority(detected: &str, expected_auth: &str) -> bool {
     if expected_auth.is_empty() {
         return false;
     }
@@ -98,12 +98,42 @@ fn proxy_arg_matches_authority(detected: &str, expected_auth: &str) -> bool {
         })
 }
 
-fn determine_run_status(
+pub fn is_native_macos_gemini_app(exe_path: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if exe_path.is_empty() {
+            return false;
+        }
+        return crate::platforms::macos::get_bundle_identifier(exe_path)
+            .is_some_and(|id| id.eq_ignore_ascii_case("com.google.GeminiMacOS"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = exe_path;
+        false
+    }
+}
+
+fn gemini_uses_profile_proxy_by_default(spec: &TargetAppSpec) -> bool {
+    spec.id == "gemini" && cfg!(target_os = "windows")
+}
+
+fn determine_run_status_with_expected(
     spec: &TargetAppSpec,
     proxy: &ProxyConfig,
     detected_proxy: Option<&str>,
+    expected_cli_proxy: Option<&str>,
+    is_native_mac_gemini: bool,
 ) -> RunStatus {
-    if spec.id == "gemini" {
+    if is_native_mac_gemini {
+        return if !spec.proxy_enabled {
+            RunStatus::RunningDirect
+        } else {
+            RunStatus::RunningUnproxied
+        };
+    }
+
+    if spec.id == "gemini" && expected_cli_proxy.is_none() {
         let expected_authority = proxy.authority().to_lowercase();
         return if !spec.proxy_enabled {
             if detected_proxy.is_none() {
@@ -125,7 +155,6 @@ fn determine_run_status(
         };
     }
 
-    let expected_cli_proxy = extract_proxy_arg(&resolve_effective_launch_args(spec, proxy));
     match expected_cli_proxy {
         Some(expected) => {
             let expected_auth = normalize_proxy_authority(&expected);
@@ -156,16 +185,142 @@ fn determine_run_status(
     }
 }
 
-pub fn get_gemini_profile_proxy() -> Option<String> {
-    if let Some(appdata) = dirs::config_dir() {
-        for sub in &["gemini", "Gemini", "Google/Gemini", "google-gemini"] {
-            let pref_path = appdata.join(sub).join("Preferences");
+#[cfg(test)]
+fn determine_run_status(
+    spec: &TargetAppSpec,
+    proxy: &ProxyConfig,
+    detected_proxy: Option<&str>,
+) -> RunStatus {
+    let is_native_mac_gemini = spec.id == "gemini" && is_native_macos_gemini_app(&spec.exe_path);
+    let expected_cli_proxy = if is_native_mac_gemini {
+        None
+    } else {
+        extract_proxy_arg(&resolve_effective_launch_args_with_hint(spec, proxy, false))
+    };
+    determine_run_status_with_expected(
+        spec,
+        proxy,
+        detected_proxy,
+        expected_cli_proxy.as_deref(),
+        is_native_mac_gemini,
+    )
+}
+
+pub(crate) fn candidate_gemini_profile_roots() -> Vec<PathBuf> {
+    let mut dirs_list = Vec::new();
+    if let Some(config_dir) = dirs::config_dir() {
+        for sub in &[
+            "gemini",
+            "Gemini",
+            "Google/Gemini",
+            "google-gemini",
+            "gemini-desktop",
+        ] {
+            let p = config_dir.join(sub);
+            if p.is_dir() && !dirs_list.contains(&p) {
+                dirs_list.push(p);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(local_dir) = dirs::data_local_dir() {
+        for sub in &[
+            "Google/Gemini/User Data",
+            "Gemini/User Data",
+            "Google/Gemini",
+            "Gemini",
+            "google-gemini",
+        ] {
+            let p = local_dir.join(sub);
+            if p.is_dir() && !dirs_list.contains(&p) {
+                dirs_list.push(p);
+            }
+        }
+    }
+
+    dirs_list
+}
+
+fn gemini_preferences_paths_in_root(root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let default_dir = root.join("Default");
+    let default_pref = default_dir.join("Preferences");
+    let root_pref = root.join("Preferences");
+
+    if default_pref.is_file() {
+        paths.push(default_pref);
+    }
+    if root_pref.is_file() {
+        paths.push(root_pref);
+    }
+    if paths.is_empty() {
+        if default_dir.is_dir() {
+            paths.push(default_dir.join("Preferences"));
+        } else {
+            paths.push(root.join("Preferences"));
+        }
+    }
+    paths
+}
+
+fn select_gemini_profile_write_roots(existing_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let roots_with_prefs: Vec<PathBuf> = existing_roots
+        .iter()
+        .filter(|dir| {
+            dir.join("Default").join("Preferences").is_file() || dir.join("Preferences").is_file()
+        })
+        .cloned()
+        .collect();
+    if !roots_with_prefs.is_empty() {
+        return roots_with_prefs;
+    }
+
+    // If no Preferences file exists yet, avoid writing into a parent directory when a child
+    // User Data root also exists (e.g. Google/Gemini alongside Google/Gemini/User Data).
+    existing_roots
+        .iter()
+        .filter(|dir| !existing_roots.iter().any(|other| other != *dir && other.starts_with(dir)))
+        .take(1)
+        .cloned()
+        .collect()
+}
+
+fn write_json_atomic(path: &Path, val: &serde_json::Value) {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        if let Ok(new_content) = serde_json::to_string_pretty(val) {
+            if let Ok(mut temp) = tempfile::Builder::new()
+                .prefix(".lar.")
+                .suffix(".tmp")
+                .tempfile_in(parent)
+            {
+                use std::io::Write;
+                if temp.write_all(new_content.as_bytes()).is_ok()
+                    && temp.as_file().sync_all().is_ok()
+                {
+                    if let Err(e) = temp.persist(path) {
+                        eprintln!("[WARN] 写入 {} 失败: {}", path.display(), e.error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn get_gemini_profile_proxy_from_roots(roots: &[PathBuf]) -> Option<String> {
+    for root in roots {
+        for pref_path in gemini_preferences_paths_in_root(root) {
             if pref_path.is_file() {
                 if let Ok(content) = std::fs::read_to_string(&pref_path) {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
                         if let Some(proxy_obj) = val.get("proxy") {
                             if let Some(server) = proxy_obj.get("server").and_then(|s| s.as_str()) {
-                                return Some(server.to_string());
+                                if !server.trim().is_empty() {
+                                    return Some(server.to_string());
+                                }
                             }
                         }
                     }
@@ -176,46 +331,122 @@ pub fn get_gemini_profile_proxy() -> Option<String> {
     None
 }
 
+pub fn get_gemini_profile_proxy() -> Option<String> {
+    let roots = candidate_gemini_profile_roots();
+    get_gemini_profile_proxy_from_roots(&roots)
+}
+
+fn sync_gemini_profile_proxy_in_roots(roots: &[PathBuf], proxy: &ProxyConfig, enabled: bool) {
+    let target_roots = select_gemini_profile_write_roots(roots);
+    for target_dir in target_roots {
+        for pref_path in gemini_preferences_paths_in_root(&target_dir) {
+            let mut val: serde_json::Value = if pref_path.is_file() {
+                match std::fs::read_to_string(&pref_path) {
+                    Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
+                        Ok(parsed) if parsed.is_object() => parsed,
+                        Ok(_) => {
+                            eprintln!(
+                                "[WARN] Gemini Preferences 根节点不是 JSON 对象，已跳过写入: {}",
+                                pref_path.display()
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[WARN] 解析 Gemini Preferences 失败，已跳过写入 ({}): {}",
+                                pref_path.display(),
+                                e
+                            );
+                            continue;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] 读取 Gemini Preferences 失败，已跳过写入 ({}): {}",
+                            pref_path.display(),
+                            e
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                serde_json::json!({})
+            };
+
+            if let Some(obj) = val.as_object_mut() {
+                if enabled {
+                    obj.insert(
+                        "proxy".to_string(),
+                        serde_json::json!({
+                            "mode": "fixed_servers",
+                            "server": proxy.url(),
+                            "bypass_list": format_chromium_bypass_list(&proxy.no_proxy)
+                        }),
+                    );
+                } else {
+                    obj.remove("proxy");
+                }
+                write_json_atomic(&pref_path, &val);
+            }
+        }
+    }
+}
+
+/// Ensures Windows Gemini Desktop's native curl/OAuth layer enables the system proxy resolver.
+/// Note: this does NOT read Chromium `Preferences["proxy"]`; it complements the `HTTP_PROXY` /
+/// `HTTPS_PROXY` environment variables injected by `launch_target` when a Windows system proxy
+/// is also configured.
+#[cfg(any(target_os = "windows", test))]
+fn enable_gemini_windows_proxy_resolver(gemini_root: &Path) {
+    if !gemini_root.is_dir() {
+        return;
+    }
+    let sys_pref_path = gemini_root.join("Config").join("sys_preferences.json");
+    let mut val: serde_json::Value = if sys_pref_path.is_file() {
+        match std::fs::read_to_string(&sys_pref_path) {
+            Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
+                Ok(parsed) if parsed.is_object() => parsed,
+                Ok(_) => {
+                    eprintln!(
+                        "[WARN] Gemini sys_preferences.json 根节点不是 JSON 对象，已跳过写入: {}",
+                        sys_pref_path.display()
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("[WARN] 解析 Gemini sys_preferences.json 失败: {}", e);
+                    return;
+                }
+            },
+            Err(_) => return,
+        }
+    } else {
+        serde_json::json!({})
+    };
+
+    if val.get("EnableProxyResolver").and_then(|v| v.as_bool()) == Some(true) {
+        return;
+    }
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("EnableProxyResolver".to_string(), serde_json::json!(true));
+        write_json_atomic(&sys_pref_path, &val);
+    }
+}
+
 pub fn sync_gemini_profile_proxy(proxy: &ProxyConfig, enabled: bool) {
-    if let Some(appdata) = dirs::config_dir() {
-        let mut target_dir = None;
-        for sub in &["gemini", "Gemini", "Google/Gemini", "google-gemini"] {
-            let dir = appdata.join(sub);
-            if dir.is_dir() {
-                target_dir = Some(dir);
-                break;
-            }
-        }
-        let target_dir = target_dir.unwrap_or_else(|| appdata.join("gemini"));
-        let pref_path = target_dir.join("Preferences");
-        let mut val: serde_json::Value = if pref_path.is_file() {
-            match std::fs::read_to_string(&pref_path) {
-                Ok(content) => serde_json::from_str(&content).unwrap_or_else(|e| {
-                    eprintln!("[WARN] 解析 Gemini Preferences 失败: {}", e);
-                    serde_json::json!({})
-                }),
-                Err(_) => serde_json::json!({}),
-            }
-        } else {
-            serde_json::json!({})
-        };
+    let roots = candidate_gemini_profile_roots();
+    if !roots.is_empty() {
+        sync_gemini_profile_proxy_in_roots(&roots, proxy, enabled);
+    }
 
-        if enabled {
-            val["proxy"] = serde_json::json!({
-                "mode": "fixed_servers",
-                "server": format!("{}:{}", proxy.host, proxy.port),
-                "bypass_list": format_chromium_bypass_list(&proxy.no_proxy)
-            });
-        } else if let Some(obj) = val.as_object_mut() {
-            obj.remove("proxy");
-        }
-
-        let _ = std::fs::create_dir_all(&target_dir);
-        if let Ok(new_content) = serde_json::to_string_pretty(&val) {
-            // Write atomically via a temporary file to prevent corruption
-            let tmp_path = target_dir.join("Preferences.tmp");
-            if std::fs::write(&tmp_path, new_content).is_ok() {
-                let _ = std::fs::rename(&tmp_path, &pref_path);
+    #[cfg(target_os = "windows")]
+    if enabled {
+        if let Some(local_dir) = dirs::data_local_dir() {
+            for sub in &["Google/Gemini", "Gemini"] {
+                let root = local_dir.join(sub);
+                if root.is_dir() {
+                    enable_gemini_windows_proxy_resolver(&root);
+                }
             }
         }
     }
@@ -409,16 +640,24 @@ impl SpecMatchContext {
     }
 }
 
-pub fn inspect_app_state(sys: &System, spec: &TargetAppSpec, proxy: &ProxyConfig) -> AppRuntimeState {
+pub(crate) fn inspect_app_state_with_cmdline(
+    sys: &System,
+    spec: &TargetAppSpec,
+    proxy: &ProxyConfig,
+) -> (AppRuntimeState, Vec<String>) {
     let Some(ctx) = SpecMatchContext::from_spec(spec) else {
-        return AppRuntimeState {
-            app_id: spec.id.clone(),
-            status: RunStatus::Stopped,
-            pids: vec![],
-            exe_path: String::new(),
-            matched_proxy: String::new(),
-            cmdline_preview: String::new(),
-        };
+        return (
+            AppRuntimeState {
+                app_id: spec.id.clone(),
+                status: RunStatus::Stopped,
+                pids: vec![],
+                exe_path: String::new(),
+                matched_proxy: String::new(),
+                cmdline_preview: String::new(),
+                native_proxy_unsupported: false,
+            },
+            Vec::new(),
+        );
     };
 
     let mut all_candidate_pids = HashSet::new();
@@ -489,32 +728,65 @@ pub fn inspect_app_state(sys: &System, spec: &TargetAppSpec, proxy: &ProxyConfig
         }
     }
 
+    let is_native_mac_gemini = spec.id == "gemini" && is_native_macos_gemini_app(&spec.exe_path);
+
     if matched_pids.is_empty() {
-        return AppRuntimeState {
-            app_id: spec.id.clone(),
-            status: RunStatus::Stopped,
-            pids: vec![],
-            exe_path: spec.exe_path.clone(),
-            matched_proxy: String::new(),
-            cmdline_preview: String::new(),
-        };
+        return (
+            AppRuntimeState {
+                app_id: spec.id.clone(),
+                status: RunStatus::Stopped,
+                pids: vec![],
+                exe_path: spec.exe_path.clone(),
+                matched_proxy: String::new(),
+                cmdline_preview: String::new(),
+                native_proxy_unsupported: is_native_mac_gemini,
+            },
+            Vec::new(),
+        );
     }
 
+    let expected_cli_proxy = if is_native_mac_gemini {
+        None
+    } else {
+        extract_proxy_arg(&resolve_effective_launch_args_with_hint(spec, proxy, false))
+    };
+
     let detected_proxy = if spec.id == "gemini" {
-        get_gemini_profile_proxy()
+        if is_native_mac_gemini {
+            None
+        } else {
+            let cli_proxy = extract_proxy_arg(&main_cmdline);
+            if expected_cli_proxy.is_some() {
+                cli_proxy
+            } else {
+                cli_proxy.or_else(get_gemini_profile_proxy)
+            }
+        }
     } else {
         extract_proxy_arg(&main_cmdline)
     };
-    let status = determine_run_status(spec, proxy, detected_proxy.as_deref());
+    let status = determine_run_status_with_expected(
+        spec,
+        proxy,
+        detected_proxy.as_deref(),
+        expected_cli_proxy.as_deref(),
+        is_native_mac_gemini,
+    );
 
-    AppRuntimeState {
+    let state = AppRuntimeState {
         app_id: spec.id.clone(),
         status,
         pids: matched_pids,
         exe_path: spec.exe_path.clone(),
         matched_proxy: detected_proxy.unwrap_or_default(),
         cmdline_preview: main_cmdline.join(" "),
-    }
+        native_proxy_unsupported: is_native_mac_gemini,
+    };
+    (state, main_cmdline)
+}
+
+pub fn inspect_app_state(sys: &System, spec: &TargetAppSpec, proxy: &ProxyConfig) -> AppRuntimeState {
+    inspect_app_state_with_cmdline(sys, spec, proxy).0
 }
 
 pub fn collect_process_tree(sys: &System, root_pids: &[u32]) -> HashSet<u32> {
@@ -666,8 +938,11 @@ pub fn format_launch_args(args: &[String]) -> String {
         .join(" ")
 }
 
-/// Builds the default CLI arguments for a target based on its platform, proxy mode, and proxy config.
-pub fn build_default_launch_args(spec: &TargetAppSpec, proxy: &ProxyConfig) -> Vec<String> {
+fn build_default_launch_args_with_hint(
+    spec: &TargetAppSpec,
+    proxy: &ProxyConfig,
+    is_native_mac_gemini: bool,
+) -> Vec<String> {
     let mut cli_args = if !spec.exe_path.is_empty() {
         let resolved_exe = crate::platforms::resolve_executable_for_launch(&spec.exe_path);
         crate::platforms::resolve_launch_extra_args(&spec.exe_path, &resolved_exe)
@@ -675,11 +950,17 @@ pub fn build_default_launch_args(spec: &TargetAppSpec, proxy: &ProxyConfig) -> V
         Vec::new()
     };
 
+    if is_native_mac_gemini {
+        // Native Google Gemini for macOS (com.google.GeminiMacOS) uses URLSession/CFNetwork,
+        // so Chromium flags like --proxy-server / --disable-quic have no effect.
+        return cli_args;
+    }
+
     if spec.proxy_enabled {
         let proxy_url = proxy.url();
         let bypass_list = format_chromium_bypass_list(&proxy.no_proxy);
 
-        if spec.id != "gemini" {
+        if !gemini_uses_profile_proxy_by_default(spec) {
             cli_args.push(format!("--proxy-server={}", proxy_url));
             cli_args.push(format!("--proxy-bypass-list={}", bypass_list));
         }
@@ -687,6 +968,23 @@ pub fn build_default_launch_args(spec: &TargetAppSpec, proxy: &ProxyConfig) -> V
     }
 
     cli_args
+}
+
+/// Builds the default CLI arguments for a target based on its platform, proxy mode, and proxy config.
+pub fn build_default_launch_args(spec: &TargetAppSpec, proxy: &ProxyConfig) -> Vec<String> {
+    let is_native_mac_gemini = spec.id == "gemini" && is_native_macos_gemini_app(&spec.exe_path);
+    build_default_launch_args_with_hint(spec, proxy, is_native_mac_gemini)
+}
+
+fn resolve_effective_launch_args_with_hint(
+    spec: &TargetAppSpec,
+    proxy: &ProxyConfig,
+    is_native_mac_gemini: bool,
+) -> Vec<String> {
+    match &spec.launch_args {
+        Some(custom) => parse_launch_args(custom),
+        None => build_default_launch_args_with_hint(spec, proxy, is_native_mac_gemini),
+    }
 }
 
 /// Resolves the final CLI arguments used when launching a target:
@@ -705,7 +1003,7 @@ pub fn launch_target(spec: &TargetAppSpec, proxy: &ProxyConfig) -> Result<u32, S
 
     let resolved_exe = crate::platforms::resolve_executable_for_launch(&spec.exe_path);
 
-    if spec.id == "gemini" {
+    if spec.id == "gemini" && !is_native_macos_gemini_app(&spec.exe_path) {
         sync_gemini_profile_proxy(proxy, spec.proxy_enabled);
     }
 
@@ -1358,6 +1656,151 @@ mod tests {
         // Explicit empty override launches with no CLI args
         spec.launch_args = Some(String::new());
         assert!(resolve_effective_launch_args(&spec, &proxy).is_empty());
+    }
+
+    #[test]
+    fn test_gemini_profile_proxy_sync_preserves_scheme_ipv6_and_avoids_fake_dirs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // No existing roots: selection must be empty (no fabricated directory)
+        let proxy_socks = ProxyConfig {
+            scheme: "socks5".into(),
+            host: "::1".into(),
+            port: 1080,
+            no_proxy: "localhost,127.0.0.1".into(),
+        };
+        assert!(select_gemini_profile_write_roots(&[]).is_empty());
+
+        // Leaf root selection when no Preferences file exists yet
+        let parent_dir = tmp.path().join("Google").join("Gemini");
+        let user_data_dir = parent_dir.join("User Data");
+        let default_dir = user_data_dir.join("Default");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        let roots = vec![user_data_dir.clone(), parent_dir.clone()];
+        assert_eq!(
+            select_gemini_profile_write_roots(&roots),
+            vec![user_data_dir.clone()]
+        );
+
+        // Parent dir + User Data/Default/Preferences: should only update User Data/Default/Preferences
+        let default_pref = default_dir.join("Preferences");
+        std::fs::write(&default_pref, r#"{"keep":123}"#).unwrap();
+
+        sync_gemini_profile_proxy_in_roots(&roots, &proxy_socks, true);
+
+        assert!(!parent_dir.join("Preferences").exists());
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&default_pref).unwrap()).unwrap();
+        assert_eq!(saved["keep"], 123);
+        assert_eq!(saved["proxy"]["mode"], "fixed_servers");
+        assert_eq!(saved["proxy"]["server"], "socks5://[::1]:1080");
+        assert_eq!(
+            get_gemini_profile_proxy_from_roots(&roots),
+            Some("socks5://[::1]:1080".to_string())
+        );
+
+        // Disabling removes only the proxy key
+        sync_gemini_profile_proxy_in_roots(&roots, &proxy_socks, false);
+        let cleared: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&default_pref).unwrap()).unwrap();
+        assert_eq!(cleared["keep"], 123);
+        assert!(cleared.get("proxy").is_none());
+        assert_eq!(get_gemini_profile_proxy_from_roots(&roots), None);
+
+        // Corrupt JSON and non-object JSON must be left untouched (no wipe, no panic)
+        std::fs::write(&default_pref, "{corrupt json").unwrap();
+        sync_gemini_profile_proxy_in_roots(&roots, &proxy_socks, true);
+        assert_eq!(
+            std::fs::read_to_string(&default_pref).unwrap(),
+            "{corrupt json"
+        );
+
+        std::fs::write(&default_pref, "[]").unwrap();
+        sync_gemini_profile_proxy_in_roots(&roots, &proxy_socks, true);
+        assert_eq!(std::fs::read_to_string(&default_pref).unwrap(), "[]");
+
+        // Windows Config/sys_preferences.json: preserves corrupt JSON, merges valid JSON, idempotent
+        let sys_pref_dir = parent_dir.join("Config");
+        std::fs::create_dir_all(&sys_pref_dir).unwrap();
+        let sys_pref_path = sys_pref_dir.join("sys_preferences.json");
+        std::fs::write(&sys_pref_path, "{broken").unwrap();
+        enable_gemini_windows_proxy_resolver(&parent_dir);
+        assert_eq!(std::fs::read_to_string(&sys_pref_path).unwrap(), "{broken");
+
+        std::fs::write(&sys_pref_path, "[]").unwrap();
+        enable_gemini_windows_proxy_resolver(&parent_dir);
+        assert_eq!(std::fs::read_to_string(&sys_pref_path).unwrap(), "[]");
+
+        std::fs::write(&sys_pref_path, r#"{"OtherKey":"val"}"#).unwrap();
+        enable_gemini_windows_proxy_resolver(&parent_dir);
+        let sys_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sys_pref_path).unwrap()).unwrap();
+        assert_eq!(sys_val["OtherKey"], "val");
+        assert_eq!(sys_val["EnableProxyResolver"], true);
+        enable_gemini_windows_proxy_resolver(&parent_dir);
+        let sys_val_again: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sys_pref_path).unwrap()).unwrap();
+        assert_eq!(sys_val_again, sys_val);
+    }
+
+    #[test]
+    fn test_gemini_default_launch_args_and_run_status() {
+        let proxy = ProxyConfig::default();
+        let mut spec = crate::core::presets::builtin_presets()
+            .into_iter()
+            .find(|s| s.id == "gemini")
+            .expect("gemini preset");
+
+        let default_args = build_default_launch_args(&spec, &proxy);
+        if cfg!(target_os = "windows") {
+            assert!(!default_args.iter().any(|a| a.starts_with("--proxy-server=")));
+            assert!(default_args.iter().any(|a| a == "--disable-quic"));
+            assert_eq!(
+                determine_run_status(&spec, &proxy, Some("http://127.0.0.1:7890")),
+                RunStatus::RunningProxied
+            );
+            assert_eq!(
+                determine_run_status(&spec, &proxy, Some("http://127.0.0.1:789")),
+                RunStatus::RestartNeeded
+            );
+            assert_eq!(
+                determine_run_status(&spec, &proxy, None),
+                RunStatus::RunningUnproxied
+            );
+        } else {
+            assert!(default_args.iter().any(|a| a.starts_with("--proxy-server=")));
+            assert!(default_args.iter().any(|a| a == "--disable-quic"));
+            assert_eq!(
+                determine_run_status(&spec, &proxy, Some("http://127.0.0.1:7890")),
+                RunStatus::RunningProxied
+            );
+            assert_eq!(
+                determine_run_status(&spec, &proxy, None),
+                RunStatus::RunningUnproxied
+            );
+        }
+
+        // Unbalanced quotes in unrelated args must not break raw argv proxy extraction
+        let raw_argv = vec![
+            "app.exe".to_string(),
+            "--title=it's".to_string(),
+            "--proxy-server=http://127.0.0.1:7890".to_string(),
+        ];
+        assert_eq!(
+            extract_proxy_arg(&raw_argv),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+
+        // Custom --proxy-server always drives status matching
+        spec.launch_args = Some("--proxy-server=http://127.0.0.1:8888".into());
+        assert_eq!(
+            determine_run_status(&spec, &proxy, Some("http://127.0.0.1:8888")),
+            RunStatus::RunningProxied
+        );
+        assert_eq!(
+            determine_run_status(&spec, &proxy, Some("http://127.0.0.1:7890")),
+            RunStatus::RestartNeeded
+        );
     }
 
     #[test]

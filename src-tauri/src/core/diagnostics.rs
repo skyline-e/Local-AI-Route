@@ -1,4 +1,7 @@
-use super::controller::{collect_process_tree, extract_proxy_arg, inspect_app_state, refresh_processes_for_inspection};
+use super::controller::{
+    collect_process_tree, extract_proxy_arg, inspect_app_state_with_cmdline,
+    proxy_arg_matches_authority, refresh_processes_for_inspection,
+};
 use super::models::{CheckStatus, DiagItem, DiagReport, ProxyConfig, TargetAppSpec};
 use std::time::Duration;
 use sysinfo::{Pid, System};
@@ -104,7 +107,7 @@ pub async fn run_diagnostics(spec: &TargetAppSpec, proxy: &ProxyConfig) -> DiagR
     let mut sys = System::new();
     refresh_processes_for_inspection(&mut sys, true);
 
-    let runtime = inspect_app_state(&sys, spec, proxy);
+    let (runtime, main_cmdline) = inspect_app_state_with_cmdline(&sys, spec, proxy);
 
     // Stage 2: CLI Args Check
     if runtime.pids.is_empty() {
@@ -116,18 +119,27 @@ pub async fn run_diagnostics(spec: &TargetAppSpec, proxy: &ProxyConfig) -> DiagR
         });
     } else {
         let expected_authority = proxy.authority().to_lowercase();
+        let is_native_mac_gemini = runtime.native_proxy_unsupported;
+        let cmdline_proxy = extract_proxy_arg(&main_cmdline);
         let detected = if !runtime.matched_proxy.is_empty() {
             Some(runtime.matched_proxy.clone())
         } else {
-            extract_proxy_arg(
-                &runtime.cmdline_preview.split_whitespace().map(|s| s.to_string()).collect::<Vec<_>>(),
-            )
+            cmdline_proxy.clone()
         };
 
-        let (status, summary) = if !spec.proxy_enabled {
+        let (status, summary) = if is_native_mac_gemini {
+            if !spec.proxy_enabled {
+                (CheckStatus::Pass, "当前处于直连模式，符合运行预期。".into())
+            } else {
+                (
+                    CheckStatus::Warn,
+                    "检测到官方原生 macOS Gemini 客户端 (com.google.GeminiMacOS)，无法通过进程级参数/环境变量强制代理。".into(),
+                )
+            }
+        } else if !spec.proxy_enabled {
             if detected.is_none() {
-                if spec.id == "gemini" {
-                    (CheckStatus::Pass, "Gemini Profile 未注入代理配置，符合直连运行预期".into())
+                if spec.id == "gemini" && cmdline_proxy.is_none() {
+                    (CheckStatus::Pass, "Gemini 未检测到代理参数或 Profile 代理配置，符合直连运行预期".into())
                 } else {
                     (CheckStatus::Pass, "主进程未携带 --proxy-server，符合直连运行预期".into())
                 }
@@ -136,8 +148,8 @@ pub async fn run_diagnostics(spec: &TargetAppSpec, proxy: &ProxyConfig) -> DiagR
             }
         } else {
             match detected {
-                Some(ref val) if val.to_lowercase().contains(&expected_authority) => {
-                    if spec.id == "gemini" {
+                Some(ref val) if proxy_arg_matches_authority(val, &expected_authority) => {
+                    if spec.id == "gemini" && cmdline_proxy.is_none() {
                         (CheckStatus::Pass, format!("Gemini Profile (Preferences) 已正确注入代理: {}", val))
                     } else {
                         (CheckStatus::Pass, format!("主进程已携带精确代理参数: --proxy-server={}", val))
@@ -147,7 +159,7 @@ pub async fn run_diagnostics(spec: &TargetAppSpec, proxy: &ProxyConfig) -> DiagR
                     (CheckStatus::Warn, format!("代理参数 ({}) 与当前配置不一致，需重启更新", val))
                 }
                 None => {
-                    if spec.id == "gemini" {
+                    if spec.id == "gemini" && cfg!(target_os = "windows") {
                         (CheckStatus::Fail, "Gemini Profile 未检测到 proxy 配置，未成功走代理".into())
                     } else {
                         (CheckStatus::Fail, "主进程未检测到 --proxy-server 参数，未成功走代理".into())
@@ -156,10 +168,21 @@ pub async fn run_diagnostics(spec: &TargetAppSpec, proxy: &ProxyConfig) -> DiagR
             }
         };
 
-        let details = if spec.id == "gemini" {
+        let details = if is_native_mac_gemini {
             vec![
                 format!("主进程命令行: {}", redact_path(&runtime.cmdline_preview)),
-                "注: Gemini 桌面版内置了命令行网络开关拦截检测，因此系统原生采用 Chromium Profile (Preferences) 注入代理，底层 NetworkService 物理流量已完整托管。".into(),
+                "说明: 官方 macOS 版 Gemini.app (com.google.GeminiMacOS) 为原生 Swift/URLSession/CFNetwork 应用，会忽略 --proxy-server、Chromium Preferences 与 HTTP_PROXY 环境变量。".into(),
+                "建议: 请在代理客户端（Clash/Mihomo/Surge/Stash 等）开启 TUN/增强模式或 macOS 系统代理后再使用。".into(),
+            ]
+        } else if spec.id == "gemini" && cmdline_proxy.is_none() {
+            let note = if cfg!(target_os = "windows") {
+                "注: Gemini 桌面版在 Windows 上会拦截命令行 --proxy-server 开关，系统采用 Chromium Profile (Preferences) 注入代理，并在启用时同步 Config/sys_preferences.json 中的 EnableProxyResolver。"
+            } else {
+                "注: 当前未检测到命令行 --proxy-server 参数，仅匹配到 Chromium Profile (Preferences) 代理配置。"
+            };
+            vec![
+                format!("主进程命令行: {}", redact_path(&runtime.cmdline_preview)),
+                note.into(),
             ]
         } else {
             vec![format!("主进程命令行: {}", redact_path(&runtime.cmdline_preview))]

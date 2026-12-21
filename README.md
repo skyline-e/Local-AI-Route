@@ -92,6 +92,8 @@ Local-AI-Route 采用 **Tauri v2 + Rust** 构建高性能底层核心，无需�
 从 [GitHub Releases](../../releases) 获取对应平台的发布包：
 - 💻 **Windows**：下载解压免安装便携包 `Local-AI-Route-<version>-windows-x64-portable.zip` 或安装包 `Local-AI-Route_<version>_x64-setup.exe`。
 - 🍎 **macOS**：下载 `Local-AI-Route_<version>_universal.dmg`（通用二进制，原生支持 Apple Silicon M 系列与 Intel 芯片），打开后拖拽至 Applications 目录。
+  - 开源发布包未配置付费 Developer ID 证书时使用 ad-hoc 签名（`Identifier=io.localairoute.launcher`），同一版本重启可正常保留“隐私与安全性 → App 管理”等权限；若从 v0.3.5 及更早版本升级且遇到权限开关重置，请先在列表中选中旧条目点击 `–` 移除，或执行 `tccutil reset SystemPolicyAppBundles io.localairoute.launcher` 后重新开启。
+  - 官方原生 macOS 版 `Gemini.app`（`com.google.GeminiMacOS`）基于 `URLSession`/`CFNetwork`，会忽略 `--proxy-server`、Chromium `Preferences` 与 `HTTP_PROXY` 环境变量；如需代理该客户端，请在代理软件中开启 TUN/增强模式或 macOS 系统代理（Electron/Chromium 版 Gemini 桌面端仍支持进程级代理注入）。
 - 🐧 **Linux**：下载 `.deb` 安装包（`sudo dpkg -i ...`）或 `.AppImage` 独立运行包（赋予执行权限 `chmod +x` 后直接运行）。
 
 运行使用：

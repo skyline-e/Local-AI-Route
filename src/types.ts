@@ -41,6 +41,7 @@ export interface AppRuntimeState {
   exe_path: string;
   matched_proxy: string;
   cmdline_preview: string;
+  native_proxy_unsupported?: boolean;
 }
 
 export interface DiagItem {

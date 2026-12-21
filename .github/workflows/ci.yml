@@ -54,7 +54,10 @@ jobs:
 
       - name: Build universal macOS bundle (manual dispatch)
         if: github.event_name == 'workflow_dispatch' && inputs.build_macos_bundle
-        run: pnpm tauri build --target universal-apple-darwin
+        run: |
+          set -euo pipefail
+          pnpm tauri build --target universal-apple-darwin
+          bash scripts/verify_macos_signature.sh
 
       - name: Upload macOS test artifact (manual dispatch)
         if: github.event_name == 'workflow_dispatch' && inputs.build_macos_bundle

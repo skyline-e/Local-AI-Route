@@ -2233,7 +2233,7 @@ onUnmounted(() => {
             <div class="flex flex-wrap items-center gap-2">
               <!-- Launch / Restart -->
               <button
-                v-if="appStatuses[currentTarget.id]?.status === 'restart_needed' || appStatuses[currentTarget.id]?.status === 'running_unproxied'"
+                v-if="(appStatuses[currentTarget.id]?.status === 'restart_needed' || appStatuses[currentTarget.id]?.status === 'running_unproxied') && !appStatuses[currentTarget.id]?.native_proxy_unsupported"
                 @click="handleLaunch(currentTarget)"
                 :disabled="Boolean(launchingIds[currentTarget.id] || stoppingIds[currentTarget.id])"
                 class="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 whitespace-nowrap shadow-sm transition"

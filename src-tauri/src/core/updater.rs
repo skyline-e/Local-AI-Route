@@ -1379,7 +1379,7 @@ fn spawn_macos_bundle_swap(
     let script = format!(
         "while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; \
          rm -rf {bak}; \
-         cp -R {src} {new_app} && mv {dst} {bak} && mv {new_app} {dst} && rm -rf {bak}; \
+         ditto {src} {new_app} && mv {dst} {bak} && mv {new_app} {dst} && rm -rf {bak}; \
          {detach}\
          rm -rf {clean}; \
          open -n {dst}",

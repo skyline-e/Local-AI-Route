@@ -23,16 +23,60 @@ fn is_app_bundle_dir(path: &Path) -> bool {
 /// Fallback/cross-platform test parser for XML `Info.plist`.
 /// On macOS, `resolve_bundle_main_executable_from_bundle` queries `NSBundle` first,
 /// which natively handles binary plists and XML entities.
-fn extract_cf_bundle_executable_from_xml(plist_content: &str) -> Option<String> {
-    static PLIST_EXE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = PLIST_EXE_RE.get_or_init(|| {
-        regex::Regex::new(r"<key>CFBundleExecutable</key>\s*<string>([^<]+)</string>")
-            .expect("valid regex")
-    });
+fn extract_plist_string_value_with_re(plist_content: &str, re: &regex::Regex) -> Option<String> {
     re.captures(plist_content)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str().trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn extract_cf_bundle_executable_from_xml(plist_content: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"<key>CFBundleExecutable</key>\s*<string>([^<]+)</string>")
+            .expect("valid regex")
+    });
+    extract_plist_string_value_with_re(plist_content, re)
+}
+
+fn extract_cf_bundle_identifier_from_xml(plist_content: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"<key>CFBundleIdentifier</key>\s*<string>([^<]+)</string>")
+            .expect("valid regex")
+    });
+    extract_plist_string_value_with_re(plist_content, re)
+}
+
+/// Reads `CFBundleIdentifier` from a `.app` bundle path or an executable inside `Contents/MacOS/`.
+/// On macOS, queries `NSBundle` first to support binary `Info.plist` files.
+pub fn get_bundle_identifier(path_str: &str) -> Option<String> {
+    let p = Path::new(path_str);
+    let bundle = if is_app_bundle_dir(p) {
+        p.to_path_buf()
+    } else {
+        let resolved = resolve_executable_for_launch(path_str);
+        resolve_app_bundle_for_launch(path_str, &resolved)?
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::rc::autoreleasepool;
+        use objc2_foundation::{NSBundle, NSURL};
+
+        let ns_id = autoreleasepool(|_| {
+            let url = NSURL::from_directory_path(&bundle)?;
+            let ns_bundle = NSBundle::bundleWithURL(&url)?;
+            ns_bundle.bundleIdentifier().map(|s| s.to_string())
+        });
+        if let Some(id) = ns_id.filter(|s| !s.is_empty()) {
+            return Some(id);
+        }
+    }
+
+    let plist_path = bundle.join("Contents").join("Info.plist");
+    let content = fs::read_to_string(&plist_path).ok()?;
+    extract_cf_bundle_identifier_from_xml(&content)
 }
 
 fn resolve_bundle_main_executable_from_bundle(bundle: &Path) -> Option<PathBuf> {
@@ -946,6 +990,31 @@ mod tests {
         assert_eq!(
             resolve_app_bundle_for_launch(&exe_str, &exe_str),
             Some(bundle)
+        );
+    }
+
+    #[test]
+    fn test_get_bundle_identifier_from_bundle_and_exe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (bundle, exe) = create_mock_app_bundle(tmp.path(), "Gemini.app", "Gemini", false);
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>Gemini</string>
+  <key>CFBundleIdentifier</key><string>com.google.GeminiMacOS</string>
+</dict></plist>"#;
+        fs::write(bundle.join("Contents").join("Info.plist"), plist).expect("write Info.plist");
+
+        assert_eq!(
+            get_bundle_identifier(&bundle.to_string_lossy()),
+            Some("com.google.GeminiMacOS".to_string())
+        );
+        assert_eq!(
+            get_bundle_identifier(&exe.to_string_lossy()),
+            Some("com.google.GeminiMacOS".to_string())
+        );
+        assert_eq!(
+            get_bundle_identifier(&tmp.path().join("standalone").to_string_lossy()),
+            None
         );
     }
 

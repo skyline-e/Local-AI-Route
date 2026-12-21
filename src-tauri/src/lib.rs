@@ -70,7 +70,9 @@ pub fn run() {
                 };
                 crate::platforms::show_native_message_box(title, &msg);
             } else {
-                if !target.warn_unsaved_on_kill {
+                let skip_relaunch_kill = target.id == "gemini"
+                    && crate::core::controller::is_native_macos_gemini_app(&target.exe_path);
+                if !target.warn_unsaved_on_kill && !skip_relaunch_kill {
                     let mut sys = System::new();
                     refresh_processes_for_inspection(&mut sys, false);
                     let runtime = inspect_app_state(&sys, &target, &initial_settings.proxy);

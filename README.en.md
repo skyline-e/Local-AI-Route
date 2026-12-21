@@ -204,6 +204,8 @@ To cater to heavy AI developers juggling multiple subscriptions and avoiding rat
 Grab the appropriate package for your system from [GitHub Releases](../../releases):
 - 💻 **Windows**: Download and extract the portable ZIP `Local-AI-Route-<version>-windows-x64-portable.zip` or install via `Local-AI-Route_<version>_x64-setup.exe`.
 - 🍎 **macOS**: Download `Local-AI-Route_<version>_universal.dmg` (Universal binary with native Apple Silicon M-series & Intel support) and drag to Applications.
+  - Open-source releases without a paid Developer ID certificate are ad-hoc signed with `Identifier=io.localairoute.launcher`, so TCC grants such as **Privacy & Security → App Management** persist across restarts within the same version. If upgrading from v0.3.5 or earlier and a permission toggle resets, remove the stale entry via `–` (or run `tccutil reset SystemPolicyAppBundles io.localairoute.launcher`) once before re-enabling it.
+  - Google's native macOS `Gemini.app` (`com.google.GeminiMacOS`) uses `URLSession`/`CFNetwork` and ignores `--proxy-server`, Chromium `Preferences`, and `HTTP_PROXY` environment variables; enable TUN/Enhanced mode or macOS System Proxy in your proxy client to route it (Electron/Chromium-based Gemini desktop apps still receive process-scoped proxy injection).
 - 🐧 **Linux**: Download the `.deb` package (`sudo dpkg -i ...`) or standalone `.AppImage` (`chmod +x` and run directly).
 
 Usage:

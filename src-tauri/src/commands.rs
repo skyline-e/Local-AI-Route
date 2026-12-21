@@ -110,7 +110,9 @@ pub fn save_settings(app: tauri::AppHandle, new_settings: AppSettings, state: St
         let _ = autolaunch.disable();
     }
     if let Some(gemini_target) = find_target_spec(&new_settings, "gemini") {
-        sync_gemini_profile_proxy(&new_settings.proxy, gemini_target.proxy_enabled);
+        if !crate::core::controller::is_native_macos_gemini_app(&gemini_target.exe_path) {
+            sync_gemini_profile_proxy(&new_settings.proxy, gemini_target.proxy_enabled);
+        }
     }
     crate::update_tray_menu(&app, &new_settings.language);
     let mut current = safe_lock(&state.settings);
@@ -196,7 +198,11 @@ pub async fn launch_app(
         let mut sys = safe_lock(&state.sys);
         refresh_processes_for_inspection(&mut sys, false);
         let runtime = inspect_app_state(&sys, &target, &settings.proxy);
-        let pids = if matches!(runtime.status, RunStatus::RestartNeeded | RunStatus::RunningUnproxied) {
+        let skip_relaunch_kill =
+            target.id == "gemini" && crate::core::controller::is_native_macos_gemini_app(&target.exe_path);
+        let pids = if !skip_relaunch_kill
+            && matches!(runtime.status, RunStatus::RestartNeeded | RunStatus::RunningUnproxied)
+        {
             runtime.pids
         } else {
             vec![]

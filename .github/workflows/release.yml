@@ -61,6 +61,10 @@ jobs:
           releaseName: 'Local-AI-Route v__VERSION__'
           args: ${{ matrix.args }}
 
+      - name: Verify macOS bundle code signature
+        if: matrix.platform == 'macos-latest'
+        run: bash scripts/verify_macos_signature.sh
+
       - name: Package & Upload Windows Portable ZIP
         if: matrix.platform == 'windows-latest'
         shell: pwsh
