@@ -9,7 +9,7 @@ use core::controller::{
     ensure_stopped_before_relaunch, inspect_app_state, launch_target, refresh_processes_for_inspection,
 };
 use core::models::RunStatus;
-use core::storage::load_settings;
+use core::storage::{append_diagnostic_log, load_settings};
 use std::sync::Mutex;
 use sysinfo::System;
 use tauri::menu::{Menu, MenuItem};
@@ -17,6 +17,75 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, WindowEvent};
 
 pub const TRAY_ID: &str = "main-tray";
+const MAIN_WINDOW_LABEL: &str = "main";
+const AUTOSTART_MINIMIZED_ARG: &str = "--minimized";
+
+fn should_start_minimized(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| arg == AUTOSTART_MINIMIZED_ARG)
+}
+
+fn should_show_on_tray_left_click(is_visible: bool, is_minimized: bool) -> bool {
+    !is_visible || is_minimized
+}
+
+fn log_window_error(message: &str) {
+    eprintln!("{message}");
+    append_diagnostic_log(message);
+}
+
+fn show_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    #[cfg(target_os = "macos")]
+    if let Err(err) = window
+        .app_handle()
+        .set_activation_policy(tauri::ActivationPolicy::Regular)
+    {
+        log_window_error(&format!(
+            "Failed to set macOS activation policy to Regular: {err}"
+        ));
+    }
+
+    if let Err(err) = window.show() {
+        log_window_error(&format!("Failed to show main window: {err}"));
+    }
+    if let Err(err) = window.unminimize() {
+        log_window_error(&format!("Failed to unminimize main window: {err}"));
+    }
+    if let Err(err) = window.set_focus() {
+        log_window_error(&format!("Failed to focus main window: {err}"));
+    }
+}
+
+fn hide_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    if let Err(err) = window.hide() {
+        log_window_error(&format!("Failed to hide main window: {err}"));
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Err(err) = window
+        .app_handle()
+        .set_activation_policy(tauri::ActivationPolicy::Accessory)
+    {
+        log_window_error(&format!(
+            "Failed to set macOS activation policy to Accessory: {err}"
+        ));
+    }
+}
+
+fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        log_window_error(&format!("Main window '{MAIN_WINDOW_LABEL}' not found"));
+        return;
+    };
+    show_window(&window);
+}
+
+fn hide_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        log_window_error(&format!("Main window '{MAIN_WINDOW_LABEL}' not found"));
+        return;
+    };
+    hide_window(&window);
+}
 
 pub fn build_tray_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>, is_en: bool) -> tauri::Result<Menu<R>> {
     let show_text = if is_en { "Show Window" } else { "显示主窗口" };
@@ -102,22 +171,21 @@ pub fn run() {
         return;
     }
 
+    let start_minimized = should_start_minimized(&args);
     let mut initial_sys = System::new();
     refresh_processes_for_inspection(&mut initial_sys, false);
 
     let is_en_locale = initial_settings.language == "en-US";
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !should_start_minimized(&args) {
+                show_main_window(app);
             }
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec!["--minimized"]),
+            Some(vec![AUTOSTART_MINIMIZED_ARG]),
         ))
         .manage(AppState {
             settings: Mutex::new(initial_settings),
@@ -165,6 +233,18 @@ pub fn run() {
             commands::skip_update_version
         ])
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            if start_minimized {
+                if let Err(err) = app
+                    .handle()
+                    .set_activation_policy(tauri::ActivationPolicy::Accessory)
+                {
+                    log_window_error(&format!(
+                        "Failed to set macOS activation policy to Accessory: {err}"
+                    ));
+                }
+            }
+
             // Build Tray Menu
             let menu = build_tray_menu(app.handle(), is_en_locale)?;
 
@@ -174,15 +254,10 @@ pub fn run() {
                 .tooltip("Local-AI-Route")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
+                        show_main_window(app);
                     }
                     "hide" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.hide();
-                        }
+                        hide_main_window(app);
                     }
                     "quit" => {
                         app.exit(0);
@@ -197,27 +272,100 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
-                        if let Some(window) = app.get_webview_window("main") {
-                            if window.is_visible().unwrap_or(false) {
-                                let _ = window.hide();
-                            } else {
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                            }
+                        let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+                            log_window_error(&format!(
+                                "Main window '{MAIN_WINDOW_LABEL}' not found"
+                            ));
+                            return;
+                        };
+                        let is_visible = window.is_visible().unwrap_or(false);
+                        let is_minimized = window.is_minimized().unwrap_or(false);
+                        if should_show_on_tray_left_click(is_visible, is_minimized) {
+                            show_window(&window);
+                        } else {
+                            hide_window(&window);
                         }
                     }
                 })
                 .build(app)?;
 
+            if !start_minimized {
+                show_main_window(app.handle());
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Prevent window from closing, hide it to tray instead
-                api.prevent_close();
-                let _ = window.hide();
+                if window.label() == MAIN_WINDOW_LABEL {
+                    // Prevent main window from closing, hide it to tray instead
+                    api.prevent_close();
+                    hide_main_window(window.app_handle());
+                }
             }
         })
         .run(tauri::generate_context!())
         .expect("error while running local-ai-route");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_show_on_tray_left_click, should_start_minimized};
+
+    fn to_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn should_start_minimized_detects_flag_after_executable() {
+        assert!(should_start_minimized(&to_args(&[
+            "Local-AI-Route.exe",
+            "--minimized"
+        ])));
+        assert!(should_start_minimized(&to_args(&[
+            "/Applications/Local-AI-Route.app/Contents/MacOS/Local-AI-Route",
+            "--foo",
+            "--minimized"
+        ])));
+    }
+
+    #[test]
+    fn should_start_minimized_ignores_missing_flag_and_argv0() {
+        assert!(!should_start_minimized(&to_args(&["Local-AI-Route.exe"])));
+        assert!(!should_start_minimized(&to_args(&[
+            "Local-AI-Route.exe",
+            "--launch",
+            "chatgpt"
+        ])));
+        assert!(!should_start_minimized(&to_args(&["--minimized"])));
+        assert!(!should_start_minimized(&to_args(&[])));
+    }
+
+    #[test]
+    fn should_show_on_tray_left_click_restores_hidden_and_minimized_window() {
+        assert!(should_show_on_tray_left_click(false, false));
+        assert!(should_show_on_tray_left_click(false, true));
+        assert!(should_show_on_tray_left_click(true, true));
+        assert!(!should_show_on_tray_left_click(true, false));
+    }
+
+    #[test]
+    fn tauri_conf_keeps_main_window_hidden_by_default() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        let windows = conf
+            .pointer("/app/windows")
+            .and_then(serde_json::Value::as_array)
+            .expect("app.windows array must exist");
+        let main_window = windows
+            .iter()
+            .find(|w| w.get("label").and_then(serde_json::Value::as_str) == Some(super::MAIN_WINDOW_LABEL))
+            .or_else(|| windows.iter().find(|w| w.get("label").is_none()))
+            .expect("main window config must exist");
+        assert_eq!(
+            main_window.get("visible").and_then(serde_json::Value::as_bool),
+            Some(false),
+            "main window should default to visible: false so autostart does not flash"
+        );
+    }
 }
