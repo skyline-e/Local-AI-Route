@@ -20,7 +20,7 @@ pub fn discover_target_executable(app_id: &str) -> Option<String> {
         "chatgpt" => &["chatgpt", "chatgpt-desktop", "openai-chatgpt"],
         "claude" => &["claude", "claude-desktop", "anthropic-claude"],
         "gemini" => &["gemini", "gemini-desktop", "google-gemini"],
-        "antigravity-app" => &["antigravity", "antigravity-desktop"],
+        "antigravity-app" => &["antigravity-app", "antigravity", "antigravity-desktop"],
         "antigravity-ide" => &["antigravity-ide", "antigravity_ide"],
         "factory" => &["factory-desktop", "factory"],
         _ => return None,

@@ -33,11 +33,11 @@
 
 ### 2.2 地区限制与运行时稳定性 Patch：`antigravity-cleaner`（`dalroot/antigravity-cleaner`）
 - **仓库地址**：https://github.com/dalroot/antigravity-cleaner
-- **当前基准 Release**：`v5.6.0`（发布于 `2026-12-13`，已于 `2026-12-16` 同步；未跟随 `v5.7.0-beta.1` 预发布版；注：`QNIX-Dev/eligibility-antigravity-patcher` 未发布任何 Release/Tag，后续统一跟随 `antigravity-cleaner` 稳定 Releases）
+- **当前基准 Release**：`v5.7.1`（发布于 `2026-12-21`，已于 `2026-12-23` 同步；注：已同步 `v2.42.0+` `hasValidAuth` `disp32` 签名、Go 1.26+ `runtime.firstmoduledata` (`textStart == 0`) 解析、1.5.28+ `selected-tier` 收敛门回退、`FORCE_INTEGRITY` 清除与 EOF Authenticode 证书剥离（保留非 EOF overlay）、`sandbox/proxy.safeDialControl` 环回代理放行跳板（单次 `.gopclntab` 解析复用、代码洞严格限定在 `.text` 且位于 `+0x200` 扩展扫描窗口之后、探测/写入一致降级并校验尾跳目标）、编译态 wrapper 跳过（含 `.bin`/`.bin.exe` 魔数校验与多余 `.bin.` 副产物拦截）、Linux `antigravity-app` 发现及 macOS bundle 验签优先/保留 entitlements 与失败日志；跳过应用内 `● Cleaner` 面板/多账号注入、SSD 缓解、Remote SSH ASAR、网站/更新器/VT 控制台与 `business_licensed_enterprise` 默认参数（本仓库本未注入）；`app.asar` 仍坚持等长替换故无需 `SyncAsarIntegrity`）
 - **本仓库关联文件**：`src-tauri/src/core/eligibility/`、`src-tauri/src/commands.rs`、`src/App.vue`、`scripts/check_eligibility_patch.py`、`THIRD_PARTY_NOTICES.md`
 
 ```text
-检查 antigravity-cleaner 是否发布了新版本 <新Tag>，若有，请对比 https://github.com/dalroot/antigravity-cleaner 从 v5.6.0 到 <新Tag> 的 Release 变更（重点看 Release Notes、CHANGELOG.md、pkg/patcher/ 以及 docs/rea_matrix/），将相关签名、路径发现与补丁修复同步到本项目的 Antigravity patch 模块（src-tauri/src/core/eligibility/、src-tauri/src/commands.rs、src/App.vue、scripts/check_eligibility_patch.py 及 THIRD_PARTY_NOTICES.md；注意保留 (?s-u) 与可执行段安全校验、app.asar 等长替换原则，默认不要引入锁死自动更新的副作用逻辑），并运行前后端及签名脚本测试验证。
+检查 antigravity-cleaner 是否发布了新版本 <新Tag>，若有，请对比 https://github.com/dalroot/antigravity-cleaner 从 v5.7.1 到 <新Tag> 的 Release 变更（重点看 Release Notes、CHANGELOG.md、pkg/patcher/ 以及 docs/rea_matrix/），将相关签名、路径发现与补丁修复同步到本项目的 Antigravity patch 模块（src-tauri/src/core/eligibility/、src-tauri/src/commands.rs、src/App.vue、scripts/check_eligibility_patch.py 及 THIRD_PARTY_NOTICES.md；注意保留 (?s-u) 与可执行段安全校验、app.asar 等长替换原则，默认不要引入锁死自动更新的副作用逻辑），并运行前后端及签名脚本测试验证。
 ```
 
 ### 2.3 双目标发现与进程识别：`EasyAntigravity`（`DSDS-CMHL/EasyAntigravity`）

@@ -51,6 +51,22 @@ pub(super) fn manager_gates() -> &'static [BinaryGate] {
                 fix_offset: 0,
             },
             BinaryGate {
+                arch: Arch::X64,
+                // Antigravity 2.42+ enlarged stack frame:
+                // cmp byte ptr [rax+8],0 ; je rel8 ; mov rdx,[rsp+disp32] ; mov [rax+0x60],rdx
+                original: Regex::new(
+                    r"(?s-u)\x80\x78\x08\x00\x74.\x48\x8b\x94\x24....\x48\x89\x50\x60",
+                )
+                .expect("x64 disp32 original signature"),
+                patched: Regex::new(
+                    r"(?s-u)\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24....\x48\x89\x50\x60",
+                )
+                .expect("x64 disp32 patched signature"),
+                // mov byte ptr [rax+8],1 ; nop ; nop
+                fix: &[0xc6, 0x40, 0x08, 0x01, 0x90, 0x90],
+                fix_offset: 0,
+            },
+            BinaryGate {
                 arch: Arch::Arm64,
                 // ldrb w3,[x0,#8] ; tbz w3,#0,skip ; ldp ... ; stp x3,x4,[x0,#0x60]
                 original: Regex::new(

@@ -1,7 +1,9 @@
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use super::binary::is_executable_magic;
 use super::{arch_affinity_score, canonical_or_clean, is_backup_or_temp_name, msg, TargetKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +238,46 @@ fn find_language_servers(roots: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
 
+    // Skip compiled wrapper binaries when their real sibling `.bin` / `.bin.exe` target exists
+    // and is a valid executable; also ignore invalid/non-executable `.bin` / `.bin.exe` sidecars.
+    let valid_bin_keys: HashSet<PathBuf> = found
+        .iter()
+        .filter(|p| {
+            let lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase())
+                .unwrap_or_default();
+            (lower.ends_with(".bin") || lower.ends_with(".bin.exe")) && is_valid_executable_file(p)
+        })
+        .map(|p| canonical_or_clean(p))
+        .collect();
+    found.retain(|p| {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            return true;
+        };
+        let lower = name.to_ascii_lowercase();
+        let key = canonical_or_clean(p);
+        if lower.ends_with(".bin") || lower.ends_with(".bin.exe") {
+            return valid_bin_keys.contains(&key);
+        }
+        let Some(parent) = p.parent() else {
+            return true;
+        };
+        let bin_sibling = parent.join(format!("{name}.bin"));
+        if valid_bin_keys.contains(&canonical_or_clean(&bin_sibling)) {
+            return false;
+        }
+        if lower.ends_with(".exe") {
+            let stem = &name[..name.len() - 4];
+            let bin_exe = parent.join(format!("{stem}.bin.exe"));
+            if valid_bin_keys.contains(&canonical_or_clean(&bin_exe)) {
+                return false;
+            }
+        }
+        true
+    });
+
     found.sort_by_key(|p| {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let mtime = fs::metadata(p).ok().and_then(|m| m.modified().ok());
@@ -246,6 +288,14 @@ fn find_language_servers(roots: &[PathBuf]) -> Vec<PathBuf> {
         )
     });
     found
+}
+
+fn is_valid_executable_file(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && is_executable_magic(&magic)
 }
 
 fn find_main_js_files(roots: &[PathBuf]) -> Vec<PathBuf> {

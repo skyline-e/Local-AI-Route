@@ -45,7 +45,7 @@
    - Repository: https://github.com/dalroot/antigravity-cleaner
    - Copyright (c) 2024-2026 Antigravity Cleaner Authors
    - License: Apache License 2.0
-   - Referenced concepts: Multi-target Antigravity binary and extension patching (`language_server` wildcarded x64/ARM64 signatures, adaptive Go `.gopclntab` `free-tier` region bypass for Antigravity 2.40.0+, `agy` CLI multi-gate signatures including `handleAuthResult`, PE32+ CheckSum & Authenticode directory fixup, flexible IDE `main.js` signature, exact-length `app.asar` Zero-Log / `write EIO` shield, VS Code extension channel-lock & re-download guard), deep V8/Partition bytecode cache cleanup, and macOS bundle quarantine clearing / ad-hoc re-signing.
+   - Referenced concepts: Multi-target Antigravity binary and extension patching (`language_server` wildcarded x64/ARM64 signatures including v2.42+ `disp32` stack-frame gate, adaptive Go `.gopclntab` `free-tier` region bypass with Go 1.26+ `firstmoduledata` and selected-tier convergence-gate fallback, `sandbox/proxy.safeDialControl` loopback proxy trampoline, `agy` CLI multi-gate signatures including `handleAuthResult`, PE32+ CheckSum / `FORCE_INTEGRITY` clear / EOF Authenticode stripping, flexible IDE `main.js` signature, exact-length `app.asar` Zero-Log / `write EIO` shield, VS Code extension channel-lock & re-download guard), deep V8/Partition bytecode cache cleanup, and macOS bundle quarantine clearing / verify-first ad-hoc re-signing.
 
 ---
 

@@ -42,7 +42,7 @@
 - 🔄 **Smart State Sensing & Safe Restart**: Real-time detection of running state, direct conflicts, and proxy port drift; sends graceful close signals first to safeguard workspace data.
 - 🩺 **Four-Dimensional Diagnostics Engine**: Comprehensive diagnostics spanning upstream tunnel reachability, main CLI arguments, LSP child process env inheritance, and kernel-level TCP snapshots with one-click privacy redaction.
 - 👥 **Multi-Account Switching & Live Quota Monitoring**: Native support for Antigravity, ChatGPT, Claude Desktop, and Factory Desktop, featuring atomic credential switching, safe process relaunch, AES-256-GCM / DPAPI credential decryption, session token expiration, and real-time 5-hour/7-day/30-day quota windows with reset countdowns.
-- 🔓 **Antigravity local compatibility adjustment**: Desktop and IDE can clear a local availability notice caused by some installation environments. Original files are kept automatically and can be restored in one step; repeat it if an app update brings the notice back. This does not change server authorization or account entitlements.
+- 🔓 **Antigravity local compatibility adjustment**: Desktop and IDE can clear a local availability notice caused by some installation environments (including Antigravity `v2.40+` / `v2.42+`, Go 1.26+, and an additive embedded-plugin loopback proxy allowance). Original `.larbak` files are kept automatically and can be restored in one step; repeat it if an app update brings the notice back. This does not change server authorization or account entitlements.
 - 🚀 **Desktop Shortcuts & Lightweight Tray**: Generate standalone desktop shortcuts with original icons, minimize to tray on close, and idle in the background with only ~20MB RAM usage.
 - 📦 **Portable & Modern Bilingual UI**: Auto-detects portable `data/` directory and standard installation modes, with instant English / Simplified Chinese switching and Dark / Light theme support.
 
@@ -195,6 +195,17 @@ To cater to heavy AI developers juggling multiple subscriptions and avoiding rat
 - **Switching Lifecycle Protection**:
   Before switching profiles, the engine verifies if the target app is running, initiates a graceful exit, atomically updates credentials and cookie stores, and relaunches the application with proxy flags intact.
 
+### 6. Antigravity Local Compatibility Adjustment & Safety Boundaries
+
+The reversible compatibility module (`src-tauri/src/core/eligibility/`) for Antigravity Desktop and IDE (including `v2.40+` / `v2.42.0+`) follows **backup-first, single-pass, fail-closed, minimal-change** principles without altering server authorization or account entitlements:
+
+- **Multi-Arch Signatures & `v2.42+` Stack Frame**: Keeps `(?s-u)` regex flags and executable-section bounds; adds the `v2.42.0+` `mov rdx, [rsp+disp32]` gate alongside existing x64 (`disp8`), ARM64, and `agy` CLI multi-gate signatures (including `handleAuthResult`).
+- **Adaptive Go `.gopclntab` `free-tier` Bypass (incl. Go 1.26+)**: Resolves `runtime.firstmoduledata.text` from data sections when `pcHeader.textStart == 0`, and falls back to the 1.5.28+ `selected-tier` convergence gate (`je rel32` on x64 / `cbz` on ARM64), failing closed on ambiguous matches.
+- **Embedded-Plugin Loopback Proxy Trampoline (`v2.42+`)**: Adds an optional, fail-closed 28-byte x86-64 trampoline for `sandbox/proxy.safeDialControl` allowing `::ffff:127.0.0.1` on any local proxy port while chaining all other addresses to `isBlockedIP`. Code-cave search is strictly bounded inside `.text` past the `+0x200` extended scan window, and inspect/patch share identical cave, `rel32`, and tail-jump verification.
+- **Single-Pass `.gopclntab` Reuse & PE Fixup**: Scans `.gopclntab` once with combined suffixes (`LANGUAGE_SERVER_FUNC_SUFFIXES`) across `free-tier` and `plugin_proxy` passes. On Windows PE images, clears `IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY` (`0x0080`) and `DataDirectory[4]`, strips invalidated EOF Authenticode cert tables only (preserving non-EOF overlays), and recalculates PE32/PE32+ CheckSum.
+- **Discovery, `app.asar` & macOS Re-Signing**: Prioritizes `antigravity-app` on Linux; skips compiled `language_server` wrappers only when their sibling `.bin` / `.bin.exe` passes executable-magic validation (ignoring corrupt `.bin` and extra `.bin.*` sidecars, with case-insensitive `.exe` handling). Keeps exact-length replacement in `app.asar` (no `ElectronAsarIntegrity` header hash change), saves `.larbak` backups for one-step restore, and uses verify-first ad-hoc bundle re-signing (`--preserve-metadata=entitlements`, no blind `--deep`) with stderr logging on macOS.
+- **Intentionally Omitted Side Effects**: Does not inject `business_licensed_enterprise` / `is_google_internal`, third-party in-app panels, or auto-update locks.
+
 ---
 
 ## Quick Start
@@ -243,6 +254,6 @@ pnpm tauri build
 
 ## Acknowledgements & License
 
-- **Upstream Inspiration**: Architectural concepts, multi-channel discovery mechanisms, and multi-account switching models are inspired by [oliver804/Local-Route-Launcher](https://github.com/oliver804/Local-Route-Launcher), [DSDS-CMHL/EasyAntigravity](https://github.com/DSDS-CMHL/EasyAntigravity), [king-sheol/claude-desktop-windows-proxy-launcher](https://github.com/king-sheol/claude-desktop-windows-proxy-launcher), [anglee0323/agy-switch](https://github.com/anglee0323/agy-switch), [liuzhao1225/codex-account-switcher](https://github.com/liuzhao1225/codex-account-switcher), and [SnlperStripes/claude-account-switcher](https://github.com/SnlperStripes/claude-account-switcher). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.
+- **Upstream Inspiration**: Architectural concepts, multi-channel discovery mechanisms, compatibility adjustments, and multi-account switching models are inspired by [oliver804/Local-Route-Launcher](https://github.com/oliver804/Local-Route-Launcher), [DSDS-CMHL/EasyAntigravity](https://github.com/DSDS-CMHL/EasyAntigravity), [king-sheol/claude-desktop-windows-proxy-launcher](https://github.com/king-sheol/claude-desktop-windows-proxy-launcher), [anglee0323/agy-switch](https://github.com/anglee0323/agy-switch), [liuzhao1225/codex-account-switcher](https://github.com/liuzhao1225/codex-account-switcher), [SnlperStripes/claude-account-switcher](https://github.com/SnlperStripes/claude-account-switcher), and [dalroot/antigravity-cleaner](https://github.com/dalroot/antigravity-cleaner). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.
 - **Local Zero-Telemetry**: No tracking, no data collection.
 - **License**: [MIT License](LICENSE)

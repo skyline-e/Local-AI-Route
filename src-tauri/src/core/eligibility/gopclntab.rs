@@ -6,6 +6,15 @@ pub(super) const REGION_FUNC_SUFFIXES: &[&str] = &[
     "authclient.ValidateAndOnboardAccount",
 ];
 
+/// Combined function suffixes scanned in a single `.gopclntab` pass for `language_server`.
+pub(super) const LANGUAGE_SERVER_FUNC_SUFFIXES: &[&str] = &[
+    "authclient.checkFreeTierEligibility",
+    "authclient.ValidateAndOnboardAccount",
+    "sandbox/proxy.safeDialControl",
+    "sandbox/proxy.isBlockedIP",
+    "net/netip.ParseAddrPort",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BinaryArch {
     Amd64,
@@ -48,7 +57,15 @@ pub(super) struct FuncRange {
 pub(super) struct BinarySlice {
     pub format: BinaryFormat,
     pub arch: BinaryArch,
+    pub text_range: (usize, usize),
     pub funcs: HashMap<String, FuncRange>,
+}
+
+struct SectionMapping {
+    name: String,
+    off: usize,
+    size: usize,
+    va: u64,
 }
 
 struct TextMapping {
@@ -57,7 +74,9 @@ struct TextMapping {
     offset: usize,
     size: usize,
     text_off: usize,
+    text_size: usize,
     text_va: u64,
+    sections: Vec<SectionMapping>,
 }
 
 /// Parses ELF64, PE32+, or Mach-O (including Universal2 Fat binaries)
@@ -82,7 +101,13 @@ pub(super) fn inspect_binary_slices(
         }
         let slice_buf = &data[m.offset..slice_end];
         let rel_text_off = m.text_off - m.offset;
-        let funcs = scan_gopclntab_in_slice(slice_buf, rel_text_off, m.text_va, suffixes);
+        let funcs = scan_gopclntab_in_slice(
+            slice_buf,
+            rel_text_off,
+            m.text_va,
+            &m.sections,
+            suffixes,
+        );
 
         let mut abs_funcs = HashMap::with_capacity(funcs.len());
         for (k, fn_range) in funcs {
@@ -95,9 +120,11 @@ pub(super) fn inspect_binary_slices(
             );
         }
 
+        let text_end = m.text_off.saturating_add(m.text_size).min(slice_end);
         slices.push(BinarySlice {
             format: m.format,
             arch: m.arch,
+            text_range: (m.text_off, text_end),
             funcs: abs_funcs,
         });
     }
@@ -171,6 +198,8 @@ fn resolve_elf64(data: &[u8]) -> Result<TextMapping, String> {
         return Err("ELF .shstrtab out of bounds".to_string());
     }
 
+    let mut text_info: Option<(usize, usize, u64)> = None;
+    let mut sections = Vec::new();
     for i in 0..shnum {
         let hdr = shoff + i * shentsize;
         let name_off = read_int(data, hdr, 4, little)? as usize;
@@ -178,18 +207,34 @@ fn resolve_elf64(data: &[u8]) -> Result<TextMapping, String> {
             continue;
         }
         let name = read_c_string_at(data, str_off + name_off, str_size - name_off);
-        if name == ".text" {
-            let sh_addr = read_int(data, hdr + 16, 8, little)?;
-            let sh_offset = read_int(data, hdr + 24, 8, little)? as usize;
-            return Ok(TextMapping {
-                format: BinaryFormat::Elf64,
-                arch,
-                offset: 0,
-                size: data.len(),
-                text_off: sh_offset,
-                text_va: sh_addr,
+        let sh_type = read_int(data, hdr + 4, 4, little)?;
+        let sh_addr = read_int(data, hdr + 16, 8, little)?;
+        let sh_offset = read_int(data, hdr + 24, 8, little)? as usize;
+        let sh_size = read_int(data, hdr + 32, 8, little)? as usize;
+        if sh_type != 8 /* SHT_NOBITS */ && sh_size > 0 {
+            if name == ".text" && text_info.is_none() {
+                text_info = Some((sh_offset, sh_size, sh_addr));
+            }
+            sections.push(SectionMapping {
+                name,
+                off: sh_offset,
+                size: sh_size,
+                va: sh_addr,
             });
         }
+    }
+
+    if let Some((text_off, text_size, text_va)) = text_info {
+        return Ok(TextMapping {
+            format: BinaryFormat::Elf64,
+            arch,
+            offset: 0,
+            size: data.len(),
+            text_off,
+            text_size,
+            text_va,
+            sections,
+        });
     }
 
     Err("ELF .text section not found".to_string())
@@ -228,22 +273,40 @@ fn resolve_pe32_plus(data: &[u8]) -> Result<TextMapping, String> {
         return Err("PE section table out of bounds".to_string());
     }
 
+    let mut text_info: Option<(usize, usize, u64)> = None;
+    let mut sections = Vec::new();
     for i in 0..num_sections {
         let sec = sec_table + i * 40;
         let name_bytes = &data[sec..sec + 8];
-        let name = name_bytes.split(|&b| b == 0).next().unwrap_or(&[]);
-        if name == b".text" {
-            let virtual_addr = read_u32_le(data, sec + 12)? as u64;
-            let raw_off = read_u32_le(data, sec + 20)? as usize;
-            return Ok(TextMapping {
-                format: BinaryFormat::Pe32Plus,
-                arch,
-                offset: 0,
-                size: data.len(),
-                text_off: raw_off,
-                text_va: image_base.saturating_add(virtual_addr),
+        let name_raw = name_bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+        let virtual_addr = read_u32_le(data, sec + 12)? as u64;
+        let raw_size = read_u32_le(data, sec + 16)? as usize;
+        let raw_off = read_u32_le(data, sec + 20)? as usize;
+        if raw_size > 0 {
+            let va = image_base.saturating_add(virtual_addr);
+            if name_raw == b".text" && text_info.is_none() {
+                text_info = Some((raw_off, raw_size, va));
+            }
+            sections.push(SectionMapping {
+                name: String::from_utf8_lossy(name_raw).into_owned(),
+                off: raw_off,
+                size: raw_size,
+                va,
             });
         }
+    }
+
+    if let Some((text_off, text_size, text_va)) = text_info {
+        return Ok(TextMapping {
+            format: BinaryFormat::Pe32Plus,
+            arch,
+            offset: 0,
+            size: data.len(),
+            text_off,
+            text_size,
+            text_va,
+            sections,
+        });
     }
 
     Err("PE .text section not found".to_string())
@@ -306,6 +369,8 @@ fn resolve_macho_thin(data: &[u8], base: usize, slice_size: usize) -> Result<Tex
     };
     let ncmds = read_int(data, base + 16, 4, little)? as usize;
     let mut pos = base + 32;
+    let mut text_info: Option<(usize, usize, u64)> = None;
+    let mut sections = Vec::new();
     for _ in 0..ncmds {
         if pos + 8 > slice_end {
             return Err("Mach-O load command out of bounds".to_string());
@@ -329,22 +394,42 @@ fn resolve_macho_thin(data: &[u8], base: usize, slice_size: usize) -> Result<Tex
                 let sec = pos + 72 + idx * 80;
                 let sectname = &data[sec..sec + 16];
                 let segname = &data[sec + 16..sec + 32];
-                if segname.starts_with(b"__TEXT\0") && sectname.starts_with(b"__text\0") {
-                    let addr = read_int(data, sec + 32, 8, little)?;
-                    let offset = read_int(data, sec + 48, 4, little)? as usize;
-                    let text_off = base.checked_add(offset).ok_or("Mach-O __text offset overflow")?;
-                    return Ok(TextMapping {
-                        format: BinaryFormat::MachO,
-                        arch,
-                        offset: base,
-                        size: slice_size,
-                        text_off,
-                        text_va: addr,
+                let addr = read_int(data, sec + 32, 8, little)?;
+                let sec_size = read_int(data, sec + 40, 8, little)? as usize;
+                let offset = read_int(data, sec + 48, 4, little)? as usize;
+                if sec_size > 0 {
+                    if segname.starts_with(b"__TEXT\0")
+                        && sectname.starts_with(b"__text\0")
+                        && text_info.is_none()
+                    {
+                        let text_off = base
+                            .checked_add(offset)
+                            .ok_or("Mach-O __text offset overflow")?;
+                        text_info = Some((text_off, sec_size, addr));
+                    }
+                    let name_raw = sectname.split(|&b| b == 0).next().unwrap_or(&[]);
+                    sections.push(SectionMapping {
+                        name: String::from_utf8_lossy(name_raw).into_owned(),
+                        off: offset,
+                        size: sec_size,
+                        va: addr,
                     });
                 }
             }
         }
         pos = next_pos;
+    }
+    if let Some((text_off, text_size, text_va)) = text_info {
+        return Ok(TextMapping {
+            format: BinaryFormat::MachO,
+            arch,
+            offset: base,
+            size: slice_size,
+            text_off,
+            text_size,
+            text_va,
+            sections,
+        });
     }
     Err("Mach-O __text section not found".to_string())
 }
@@ -355,6 +440,7 @@ fn scan_gopclntab_in_slice(
     buf: &[u8],
     text_off: usize,
     text_va: u64,
+    sections: &[SectionMapping],
     suffixes: &[&str],
 ) -> HashMap<String, FuncRange> {
     const MAGICS: &[[u8; 6]] = &[
@@ -406,9 +492,16 @@ fn scan_gopclntab_in_slice(
                 continue;
             }
 
+            // For newer Go binaries (e.g. Go 1.26+), pcHeader.textStart is 0, so resolve via
+            // runtime.firstmoduledata in data sections.
+            let resolved_text_start = if header_text_start == 0 {
+                resolve_first_moduledata_text_start(buf, sections, i, fn_off, pcln_off)
+            } else {
+                header_text_start
+            };
             let mut go_text_off = text_off;
-            if header_text_start != 0 && text_va != 0 && header_text_start != text_va {
-                let diff = header_text_start as i128 - text_va as i128;
+            if resolved_text_start != 0 && text_va != 0 && resolved_text_start != text_va {
+                let diff = resolved_text_start as i128 - text_va as i128;
                 let candidate = text_off as i128 + diff;
                 if candidate >= 0 && candidate < buf.len() as i128 {
                     go_text_off = candidate as usize;
@@ -469,6 +562,65 @@ fn scan_gopclntab_in_slice(
     }
 
     HashMap::new()
+}
+
+/// Locates `runtime.firstmoduledata` in data sections when `pcHeader.textStart == 0`
+/// and returns its `moduledata.text` virtual address.
+fn resolve_first_moduledata_text_start(
+    buf: &[u8],
+    sections: &[SectionMapping],
+    pc_header_off: usize,
+    fn_off: u64,
+    pcln_off: u64,
+) -> u64 {
+    let mut pc_header_va = 0u64;
+    for s in sections {
+        let Some(end) = s.off.checked_add(s.size) else {
+            continue;
+        };
+        if pc_header_off >= s.off && pc_header_off < end {
+            pc_header_va = s.va.saturating_add((pc_header_off - s.off) as u64);
+            break;
+        }
+    }
+    if pc_header_va == 0 {
+        return 0;
+    }
+
+    const PRIORITIES: &[&[&str]] = &[
+        &[".data", "__data"],
+        &[".noptrdata", "__noptrdata", ".data.rel.ro", "__const", ".rdata"],
+    ];
+    for names in PRIORITIES {
+        for s in sections {
+            if !names.contains(&s.name.as_str()) || s.size < 192 {
+                continue;
+            }
+            let sec_end = s.off.saturating_add(s.size).min(buf.len());
+            // Real ELF/PE/Mach-O data sections are pointer-aligned; stepping by 8 from `s.off`
+            // also preserves alignment for synthetic section buffers.
+            let mut off = s.off;
+            while off.saturating_add(192) <= sec_end {
+                if read_u64_le(buf, off).ok() == Some(pc_header_va) {
+                    let funcname_ptr = read_u64_le(buf, off + 8).unwrap_or(0);
+                    let pcln_ptr = read_u64_le(buf, off + 104).unwrap_or(0);
+                    let ftab_ptr = read_u64_le(buf, off + 128).unwrap_or(0);
+                    if funcname_ptr == pc_header_va.wrapping_add(fn_off)
+                        || pcln_ptr == pc_header_va.wrapping_add(pcln_off)
+                        || ftab_ptr == pc_header_va.wrapping_add(pcln_off)
+                    {
+                        let text = read_u64_le(buf, off + 176).unwrap_or(0);
+                        let etext = read_u64_le(buf, off + 184).unwrap_or(0);
+                        if text != 0 && etext > text {
+                            return text;
+                        }
+                    }
+                }
+                off += 8;
+            }
+        }
+    }
+    0
 }
 
 fn read_c_bytes_at(buf: &[u8], start: usize, max_len: usize) -> &[u8] {

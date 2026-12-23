@@ -13,6 +13,7 @@ mod freetier;
 mod gopclntab;
 mod ide;
 mod pe_checksum;
+mod plugin_proxy;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -29,13 +30,19 @@ use binary::{
 };
 use discovery::{discover_targets, DiscoveredTarget};
 use freetier::{
-    analyze_free_tier_binary, patch_free_tier_bytes, FreeTierPatchError, FreeTierStatus,
+    analyze_free_tier_slices, patch_free_tier_bytes, patch_free_tier_bytes_with_slices,
+    FreeTierPatchError, FreeTierStatus,
 };
+use gopclntab::{inspect_binary_slices, BinarySlice, LANGUAGE_SERVER_FUNC_SUFFIXES};
 use ide::{
     clear_ide_bytecode_cache, inspect_asar_zero_log, inspect_ide, inspect_vscode_extension,
     patch_asar_zero_log_bytes, patch_vscode_extension_bytes, replace_ide_gate,
 };
 use pe_checksum::fixup_pe_checksum;
+use plugin_proxy::{
+    inspect_safe_dial_loopback_in_slices, patch_safe_dial_loopback_bytes_with_slices,
+    PluginProxyState,
+};
 
 const BACKUP_SUFFIX: &str = ".larbak";
 
@@ -891,9 +898,18 @@ fn locked_status(
 }
 
 fn inspect_free_tier_summary(data: &[u8], is_en: bool) -> Result<Option<PatchStatus>, String> {
-    let Ok(analyses) = analyze_free_tier_binary(data) else {
+    let Ok(slices) = inspect_binary_slices(data, gopclntab::REGION_FUNC_SUFFIXES) else {
         return Ok(None);
     };
+    inspect_free_tier_summary_in_slices(data, &slices, is_en)
+}
+
+fn inspect_free_tier_summary_in_slices(
+    data: &[u8],
+    slices: &[BinarySlice],
+    is_en: bool,
+) -> Result<Option<PatchStatus>, String> {
+    let analyses = analyze_free_tier_slices(data, slices);
     let mut has_unpatched = false;
     let mut has_patched = false;
     for a in &analyses {
@@ -916,6 +932,14 @@ fn inspect_free_tier_summary(data: &[u8], is_en: bool) -> Result<Option<PatchSta
         Ok(Some(PatchStatus::Patched))
     } else {
         Ok(None)
+    }
+}
+
+fn plugin_proxy_status_from_slices(data: &[u8], slices: &[BinarySlice]) -> Option<PatchStatus> {
+    match inspect_safe_dial_loopback_in_slices(data, slices) {
+        PluginProxyState::Unpatched => Some(PatchStatus::Unpatched),
+        PluginProxyState::Patched => Some(PatchStatus::Patched),
+        PluginProxyState::NotApplicable => None,
     }
 }
 
@@ -947,19 +971,28 @@ fn inspect_target_bytes(
                 Err(err) => return (TargetInspection::Error, Some(err)),
             };
             let legacy_res = inspect_binary_unique(data, &slices, manager_gates(), is_en);
-            let ft_res = inspect_free_tier_summary(data, is_en);
+            let go_slices = inspect_binary_slices(data, LANGUAGE_SERVER_FUNC_SUFFIXES).ok();
+            let ft_res = match go_slices.as_deref() {
+                Some(gs) => inspect_free_tier_summary_in_slices(data, gs, is_en),
+                None => Ok(None),
+            };
+            let pp_opt = go_slices
+                .as_deref()
+                .and_then(|gs| plugin_proxy_status_from_slices(data, gs));
 
             match (legacy_res, ft_res) {
                 (Err(BinaryInspectionErr::Conflict(err)), _) | (_, Err(err)) => {
                     (TargetInspection::Error, Some(err))
                 }
                 (Ok((legacy_st, _)), Ok(ft_opt)) => {
-                    let combined = combine_patch_status(Some(legacy_st), ft_opt)
+                    let base = combine_patch_status(Some(legacy_st), ft_opt)
                         .unwrap_or(legacy_st);
+                    let combined = combine_patch_status(Some(base), pp_opt).unwrap_or(base);
                     (TargetInspection::Applicable(combined), None)
                 }
                 (Err(BinaryInspectionErr::NotFound(_)), Ok(Some(ft_st))) => {
-                    (TargetInspection::Applicable(ft_st), None)
+                    let combined = combine_patch_status(Some(ft_st), pp_opt).unwrap_or(ft_st);
+                    (TargetInspection::Applicable(combined), None)
                 }
                 (Err(BinaryInspectionErr::NotFound(err)), Ok(None)) => {
                     (TargetInspection::NotApplicable, Some(err))
@@ -1020,7 +1053,15 @@ fn build_patched_bytes(
                 Err(BinaryInspectionErr::NotFound(_)) => {}
             }
 
-            match patch_free_tier_bytes(&out) {
+            // Parse `.gopclntab` once and reuse slices across free-tier and plugin_proxy passes
+            // (all edits are fixed-length or inside existing `.text` caves, keeping offsets stable).
+            let go_slices = inspect_binary_slices(&out, LANGUAGE_SERVER_FUNC_SUFFIXES).ok();
+            let ft_result = match go_slices.as_deref() {
+                Some(gs) => patch_free_tier_bytes_with_slices(&out, gs),
+                None => Err(FreeTierPatchError::NotApplicable),
+            };
+
+            match ft_result {
                 Ok((Some(ft_out), _)) => {
                     found_any = true;
                     out = ft_out;
@@ -1043,6 +1084,17 @@ fn build_patched_bytes(
                         "free-tier 补丁写入范围超出文件，已拒绝修改。",
                         &format!("Free-tier patch write out of bounds ({err}); modification refused."),
                     ));
+                }
+            }
+
+            // Additive & fail-closed: allow loopback 127.0.0.1 (any port) in
+            // sandbox/proxy.safeDialControl so embedded plugins work with local proxies without TUN.
+            if found_any {
+                if let Some(gs) = go_slices.as_deref() {
+                    if let Some(pp_out) = patch_safe_dial_loopback_bytes_with_slices(&out, gs) {
+                        out = pp_out;
+                        changed = true;
+                    }
                 }
             }
 
@@ -1182,8 +1234,6 @@ fn is_backup_or_temp_name(name: &str) -> bool {
         ".tmp",
         ".old",
         ".orig",
-        ".bin",
-        ".bin.exe",
         ".pdb",
         ".json",
         ".txt",
@@ -1208,7 +1258,12 @@ fn is_backup_or_temp_name(name: &str) -> bool {
     if suffixes.iter().any(|s| low.ends_with(s)) {
         return true;
     }
-    low.contains(".lar-tmp") || low.contains(".before-update") || low.contains(".bin.")
+    let extra_bin_dot = if let Some(prefix) = low.strip_suffix(".bin.exe") {
+        prefix.contains(".bin.")
+    } else {
+        low.contains(".bin.")
+    };
+    low.contains(".lar-tmp") || low.contains(".before-update") || extra_bin_dot
 }
 
 fn arch_affinity_score(name: &str) -> i32 {
@@ -1425,14 +1480,54 @@ fn resign_macho_if_needed(_path: &Path, _data: &[u8], _is_en: bool) -> Result<()
 
 #[cfg(target_os = "macos")]
 fn resign_app_bundle_best_effort(bundle: &Path) {
-    let _ = std::process::Command::new("xattr")
+    let verify_ok = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(bundle)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if verify_ok {
+        return;
+    }
+    let _ = std::process::Command::new("/usr/bin/xattr")
         .args(["-dr", "com.apple.quarantine"])
         .arg(bundle)
         .output();
-    let _ = std::process::Command::new("codesign")
-        .args(["--force", "--deep", "--sign", "-"])
+    match std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--preserve-metadata=entitlements"])
         .arg(bundle)
-        .output();
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            if let Ok(ver) = std::process::Command::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(bundle)
+                .output()
+            {
+                if !ver.status.success() {
+                    let stderr = String::from_utf8_lossy(&ver.stderr);
+                    eprintln!(
+                        "[eligibility] macOS bundle re-sign verification failed for {}: {}",
+                        bundle.display(),
+                        stderr.trim()
+                    );
+                }
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            eprintln!(
+                "[eligibility] macOS bundle re-sign failed for {}: {}",
+                bundle.display(),
+                stderr.trim()
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "[eligibility] failed to invoke codesign for {}: {err}",
+                bundle.display()
+            );
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1609,6 +1704,30 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(status, PatchStatus::Patched);
+    }
+
+    #[test]
+    fn detects_and_patches_x64_disp32_gate_v242() {
+        // Antigravity 2.42+ enlarged stack frame: mov rdx, [rsp+disp32]
+        let sig = [
+            0x80, 0x78, 0x08, 0x00, 0x74, 0x47,
+            0x48, 0x8b, 0x94, 0x24, 0x88, 0x00, 0x00, 0x00,
+            0x48, 0x89, 0x50, 0x60,
+        ];
+        let file = pe_with_section(&sig);
+        let slices = executable_info(&file, None, false).unwrap();
+        let (status, sites) = inspect_binary_unique(&file, &slices, manager_gates(), false)
+            .ok()
+            .unwrap();
+        assert_eq!(status, PatchStatus::Unpatched);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].offset, 0x200);
+
+        let patched = apply_binary_sites(&file, &sites, manager_gates(), false).unwrap();
+        let (status2, _) = inspect_binary_unique(&patched, &slices, manager_gates(), false)
+            .ok()
+            .unwrap();
+        assert_eq!(status2, PatchStatus::Patched);
     }
 
     #[test]
@@ -2039,5 +2158,42 @@ const target = options.targetPathOverride;
         assert!(restored.success);
         assert_eq!(restored.status.status, PatchStatus::Unpatched);
         assert_eq!(fs::read(&ls).unwrap(), elf);
+    }
+
+    #[test]
+    fn discovery_skips_wrapper_only_when_sibling_bin_is_valid_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exe = root.join("Antigravity.exe");
+        fs::write(&exe, b"stub").unwrap();
+        let bin_dir = root.join("resources").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // Case 1: valid PE `.bin.exe` hides mixed-case wrapper `.Exe`.
+        let wrapper_exe = bin_dir.join("language_server.Exe");
+        let real_bin_exe = bin_dir.join("language_server.bin.exe");
+        let pe = pe_with_section(&x64_gate(false));
+        fs::write(&wrapper_exe, &pe).unwrap();
+        fs::write(&real_bin_exe, &pe).unwrap();
+
+        let targets = discover_targets("antigravity-app", &exe.to_string_lossy(), false, false)
+            .unwrap();
+        let ls_names: Vec<_> = targets
+            .iter()
+            .filter(|t| t.kind == TargetKind::LanguageServer)
+            .filter_map(|t| t.path.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert_eq!(ls_names, vec!["language_server.bin.exe"]);
+
+        // Case 2: empty/non-executable `.bin.exe` must NOT hide the real wrapper/binary.
+        fs::write(&real_bin_exe, b"empty-corrupt").unwrap();
+        let targets2 = discover_targets("antigravity-app", &exe.to_string_lossy(), false, false)
+            .unwrap();
+        let ls_names2: Vec<_> = targets2
+            .iter()
+            .filter(|t| t.kind == TargetKind::LanguageServer)
+            .filter_map(|t| t.path.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert!(ls_names2.contains(&"language_server.Exe"));
     }
 }

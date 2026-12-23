@@ -117,3 +117,27 @@ flowchart TD
   - **全新会话重置**：提供“临时重置 Factory 会话”功能，一键清理当前客户端会话以绑定新号，登录后即刻一键导入。
 - **切换生命周期保护**：
   在执行账号切换前，引擎会自动检测目标应用是否正在运行，触发平滑安全退出；完成凭证和 Cookie 库原子替换后，再以用户配置的代理参数重新拉起应用，确保客户端 100% 以新身份加载。
+
+## 6. Antigravity 本机兼容性调整与安全边界
+
+针对 Antigravity 桌面版与 IDE（含 `v2.40+` / `v2.42.0+`）的本地兼容性调整（`src-tauri/src/core/eligibility/`）遵循**可逆备份、单次解析、失败封闭（fail-closed）与最小改动**原则，不涉及服务端授权或账号权益修改：
+
+- **多架构二进制签名与 `v2.42+` 栈帧适配**：
+  保留正则 `(?s-u)` 与可执行节边界校验，在既有 x64 (`disp8`) 与 ARM64 签名之外，新增 `v2.42.0+` 扩容栈帧的 `mov rdx, [rsp+disp32]` 门控签名，以及 `agy` CLI 多门控签名（含 `handleAuthResult`）。
+- **Go `.gopclntab` 自适应 `free-tier` 绕过（含 Go 1.26+）**：
+  - 在 `pcHeader.textStart == 0` 的新式 Go 二进制中，扫描 `.data` / `.noptrdata` / `.data.rel.ro` 等段定位 `runtime.firstmoduledata.text` 以恢复真实代码偏移。
+  - 兼容 1.5.28+ `authclient.checkFreeTierEligibility` 的 `selected-tier` 收敛门回退（x64 `je rel32` 与 ARM64 `cbz`），命中不唯一时严格 fail-closed 拒绝修改。
+- **嵌入式插件环回代理放行跳板（`v2.42+`）**：
+  对 `amd64` 目标中存在 `sandbox/proxy.safeDialControl` 的二进制，按附加、可降级策略插入 28 字节 x86-64 跳板，放行 `::ffff:127.0.0.1`（任意本地代理端口），其余地址仍链回原始 `isBlockedIP`。代码洞搜索严格限定在目标 `.text` 可执行段且位于 `+0x200` 扩展扫描窗口之后；探测与写入路径统一校验代码洞及 `rel32` 可达性，且复验时校验尾跳目标范围。
+- **单次 `.gopclntab` 解析复用**：
+  `language_server` 探测与写入通过合并后缀集合（`LANGUAGE_SERVER_FUNC_SUFFIXES`）仅执行一次 `.gopclntab` 扫描并在 `free-tier` 与 `plugin_proxy` 之间复用切片，降低大体积二进制（100–200 MB）的扫描开销。
+- **PE 校验和修复与非 EOF 数据保护**：
+  修改 Windows PE 文件后，清除 `IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY` (`0x0080`) 与失效的 `DataDirectory[4]` 证书表目录项；仅当 Authenticode 证书表位于 EOF 且处于所有 section 之后时截断剥离（保留非 EOF overlay），最后重算标准 PE32/PE32+ CheckSum。
+- **目标发现与 wrapper 消歧**：
+  - Linux `antigravity-app` 发现候选列表已前置 `"antigravity-app"`。
+  - 当安装目录同时存在编译态 `language_server` wrapper 与同目录 `.bin` / `.bin.exe` 本体时，仅在 `.bin` / `.bin.exe` 通过可执行文件魔数校验时跳过 wrapper；同时继续过滤损坏的 `.bin`、`*.bin.corrupt.*` 及多余 `.bin.` 前缀的异常副产物，并支持大小写不敏感 `.exe` 匹配。
+- **`app.asar` 等长替换与平台重签名**：
+  - 对 `app.asar` 严格坚持等长字节替换，不改变 header JSON 哈希，因此无需额外同步 `ElectronAsarIntegrity`。
+  - 所有修改前保留 `.larbak` 原文件备份并支持一键还原；macOS `.app` bundle 在需要时先执行 `codesign --verify --deep --strict`，仅在失效时清除 quarantine 并以 `--force --sign - --preserve-metadata=entitlements` 重签（不盲目 `--deep`），重签失败或复验异常时输出 stderr 日志。
+- **默认不引入的副作用**：
+  不注入 `business_licensed_enterprise` / `is_google_internal` 等企业默认参数，不注入第三方应用内面板，也不锁定应用自动更新。

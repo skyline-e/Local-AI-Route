@@ -7,6 +7,8 @@ import tempfile
 
 X64_ORIGINAL = re.compile(rb"\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60", re.S)
 X64_PATCHED = re.compile(rb"\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60", re.S)
+X64_DISP32_ORIGINAL = re.compile(rb"\x80\x78\x08\x00\x74.\x48\x8b\x94\x24....\x48\x89\x50\x60", re.S)
+X64_DISP32_PATCHED = re.compile(rb"\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24....\x48\x89\x50\x60", re.S)
 X64_FIX = b"\xc6\x40\x08\x01\x90\x90"
 ARM_ORIGINAL = re.compile(rb"\x03\x20\x40\x39...\x36....\x03\x10\x06\xa9", re.S)
 ARM_PATCHED = re.compile(rb"\x23\x00\x80\x52\x03\x20\x00\x39....\x03\x10\x06\xa9", re.S)
@@ -91,6 +93,16 @@ def check_binary():
     patched[off:off + len(X64_FIX)] = X64_FIX
     assert one(X64_PATCHED, bytes(patched), span) == off
     assert not X64_ORIGINAL.search(bytes(patched), *span)
+
+    gate_disp32 = b"\x80\x78\x08\x00\x74\x47\x48\x8b\x94\x24\x88\x00\x00\x00\x48\x89\x50\x60"
+    blob_d32 = pe(b"\x00" * 16 + gate_disp32)
+    span_d32 = executable_range(blob_d32)
+    off_d32 = one(X64_DISP32_ORIGINAL, blob_d32, span_d32)
+    assert off_d32 == 0x210
+    patched_d32 = bytearray(blob_d32)
+    patched_d32[off_d32:off_d32 + len(X64_FIX)] = X64_FIX
+    assert one(X64_DISP32_PATCHED, bytes(patched_d32), span_d32) == off_d32
+    assert not X64_DISP32_ORIGINAL.search(bytes(patched_d32), *span_d32)
 
     arm = bytes([0x03, 0x20, 0x40, 0x39, 0x43, 0x02, 0x03, 0x36, 0xE3, 0x13, 0x48, 0xA9, 0x03, 0x10, 0x06, 0xA9])
     assert ARM_ORIGINAL.fullmatch(arm)

@@ -36,14 +36,13 @@ pub(super) struct FreeTierAnalysis {
     pub after_bytes: Vec<u8>,
 }
 
-/// Performs read-only `.gopclntab` + instruction-pattern analysis on a Go binary.
-pub(super) fn analyze_free_tier_binary(data: &[u8]) -> Result<Vec<FreeTierAnalysis>, String> {
-    let slices = inspect_binary_slices(data, REGION_FUNC_SUFFIXES)?;
+/// Performs read-only `.gopclntab` + instruction-pattern analysis on pre-parsed slices.
+pub(super) fn analyze_free_tier_slices(data: &[u8], slices: &[BinarySlice]) -> Vec<FreeTierAnalysis> {
     let mut results = Vec::with_capacity(slices.len());
     for s in slices {
-        results.push(analyze_free_tier_slice(data, &s));
+        results.push(analyze_free_tier_slice(data, s));
     }
-    Ok(results)
+    results
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,8 +58,17 @@ pub(super) enum FreeTierPatchError {
 pub(super) fn patch_free_tier_bytes(
     data: &[u8],
 ) -> Result<(Option<Vec<u8>>, Vec<FreeTierAnalysis>), FreeTierPatchError> {
-    let analyses =
-        analyze_free_tier_binary(data).map_err(|_| FreeTierPatchError::NotApplicable)?;
+    let slices =
+        inspect_binary_slices(data, REGION_FUNC_SUFFIXES).map_err(|_| FreeTierPatchError::NotApplicable)?;
+    patch_free_tier_bytes_with_slices(data, &slices)
+}
+
+/// Applies the free-tier region-check bypass using pre-parsed `.gopclntab` slices.
+pub(super) fn patch_free_tier_bytes_with_slices(
+    data: &[u8],
+    slices: &[BinarySlice],
+) -> Result<(Option<Vec<u8>>, Vec<FreeTierAnalysis>), FreeTierPatchError> {
+    let analyses = analyze_free_tier_slices(data, slices);
     let mut out: Option<Vec<u8>> = None;
     let mut found_any = false;
 
@@ -141,6 +149,15 @@ fn analyze_free_tier_slice(buf: &[u8], s: &BinarySlice) -> FreeTierAnalysis {
             after_bytes: Vec::new(),
         };
     }
+
+    // Fallback: 1.5.28+ selected-tier convergence gate in authclient.checkFreeTierEligibility.
+    if let Some(fn_range) = s.funcs.get("authclient.checkFreeTierEligibility") {
+        return match s.arch {
+            BinaryArch::Amd64 => analyze_x64_selected_tier_gate(buf, s.format, fn_range),
+            BinaryArch::Arm64 => analyze_arm64_selected_tier_gate(buf, s.format, fn_range),
+        };
+    }
+
     FreeTierAnalysis {
         format: s.format,
         arch: s.arch,
@@ -1071,6 +1088,159 @@ fn analyze_arm64_free_tier_in_range(
     finalize_free_tier_candidates(format, BinaryArch::Arm64, &candidates)
 }
 
+// --- 1.5.28+ Selected-Tier Convergence Gate Fallback ---
+
+fn analyze_x64_selected_tier_gate(
+    buf: &[u8],
+    format: BinaryFormat,
+    fn_range: &FuncRange,
+) -> FreeTierAnalysis {
+    let mut hits: Vec<(usize, FreeTierStatus, Vec<u8>)> = Vec::new();
+    let mut p = fn_range.start;
+    while p.saturating_add(6) <= fn_range.end {
+        let (target, status, patched) = if buf[p] == 0x0f && buf[p + 1] == 0x84 {
+            let rel32 = i32::from_le_bytes(buf[p + 2..p + 6].try_into().unwrap()) as isize;
+            let t = p as isize + 6 + rel32;
+            (
+                t,
+                FreeTierStatus::Unpatched,
+                vec![0x90, 0xe9, buf[p + 2], buf[p + 3], buf[p + 4], buf[p + 5]],
+            )
+        } else if buf[p] == 0x90 && buf[p + 1] == 0xe9 {
+            let rel32 = i32::from_le_bytes(buf[p + 2..p + 6].try_into().unwrap()) as isize;
+            let t = p as isize + 6 + rel32;
+            (t, FreeTierStatus::Patched, buf[p..p + 6].to_vec())
+        } else if buf[p] == 0xe9 && buf[p + 5] == 0x90 {
+            let rel32 = i32::from_le_bytes(buf[p + 1..p + 5].try_into().unwrap()) as isize;
+            let t = p as isize + 5 + rel32;
+            (t, FreeTierStatus::Patched, buf[p..p + 6].to_vec())
+        } else {
+            p += 1;
+            continue;
+        };
+
+        if target > (p + 6) as isize
+            && target < fn_range.end as isize
+            && is_x64_early_return_nil(buf, target, fn_range.end)
+        {
+            hits.push((p, status, patched));
+            p += 6;
+            continue;
+        }
+        p += 1;
+    }
+
+    if hits.is_empty() {
+        return FreeTierAnalysis {
+            format,
+            arch: BinaryArch::Amd64,
+            status: FreeTierStatus::PatternMissing,
+            branch_offset: 0,
+            after_bytes: Vec::new(),
+        };
+    }
+    if hits.len() > 1 {
+        return FreeTierAnalysis {
+            format,
+            arch: BinaryArch::Amd64,
+            status: FreeTierStatus::Ambiguous,
+            branch_offset: 0,
+            after_bytes: Vec::new(),
+        };
+    }
+    let (branch_offset, status, after_bytes) = hits.into_iter().next().unwrap();
+    FreeTierAnalysis {
+        format,
+        arch: BinaryArch::Amd64,
+        status,
+        branch_offset,
+        after_bytes,
+    }
+}
+
+fn analyze_arm64_selected_tier_gate(
+    buf: &[u8],
+    format: BinaryFormat,
+    fn_range: &FuncRange,
+) -> FreeTierAnalysis {
+    let mut cbz_hits = Vec::new();
+    let mut b_hits = Vec::new();
+    let mut p = fn_range.start;
+    while p.saturating_add(4) <= fn_range.end {
+        let w = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap());
+        if (w & 0x7f00_0000) == 0x3400_0000 {
+            let imm19 = sign_extend_32((w >> 5) & 0x7_ffff, 19);
+            let target = p as isize + imm19 * 4;
+            if target > p as isize
+                && target < fn_range.end as isize
+                && is_arm64_early_return_nil(buf, target as usize, fn_range.end)
+            {
+                let delta = target - p as isize;
+                let off26 = delta / 4;
+                if delta % 4 == 0 && (-(1 << 25)..(1 << 25)).contains(&off26) {
+                    let patched_word = 0x1400_0000u32 | ((off26 as u32) & 0x03ff_ffff);
+                    cbz_hits.push(FreeTierAnalysis {
+                        format,
+                        arch: BinaryArch::Arm64,
+                        status: FreeTierStatus::Unpatched,
+                        branch_offset: p,
+                        after_bytes: patched_word.to_le_bytes().to_vec(),
+                    });
+                }
+            }
+            p += 4;
+            continue;
+        }
+        if let Some(target) = decode_arm64_uncond_branch_target(w, p) {
+            if target > p as isize
+                && target < fn_range.end as isize
+                && is_arm64_early_return_nil(buf, target as usize, fn_range.end)
+            {
+                b_hits.push(FreeTierAnalysis {
+                    format,
+                    arch: BinaryArch::Arm64,
+                    status: FreeTierStatus::Patched,
+                    branch_offset: p,
+                    after_bytes: buf[p..p + 4].to_vec(),
+                });
+            }
+        }
+        p += 4;
+    }
+
+    if cbz_hits.len() > 1 {
+        return FreeTierAnalysis {
+            format,
+            arch: BinaryArch::Arm64,
+            status: FreeTierStatus::Ambiguous,
+            branch_offset: 0,
+            after_bytes: Vec::new(),
+        };
+    }
+    if let Some(hit) = cbz_hits.into_iter().next() {
+        return hit;
+    }
+    if b_hits.len() > 1 {
+        return FreeTierAnalysis {
+            format,
+            arch: BinaryArch::Arm64,
+            status: FreeTierStatus::Ambiguous,
+            branch_offset: 0,
+            after_bytes: Vec::new(),
+        };
+    }
+    if let Some(hit) = b_hits.into_iter().next() {
+        return hit;
+    }
+    FreeTierAnalysis {
+        format,
+        arch: BinaryArch::Arm64,
+        status: FreeTierStatus::PatternMissing,
+        branch_offset: 0,
+        after_bytes: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1415,6 +1585,152 @@ mod tests {
             &FuncRange {
                 start: 0,
                 end: fn_buf.len(),
+            },
+        );
+        assert_eq!(res.status, FreeTierStatus::Ambiguous);
+    }
+
+    fn build_synthetic_elf64_with_moduledata(machine: u16, fn_body: &[u8]) -> (Vec<u8>, usize) {
+        const TEXT_OFF: usize = 0x1000;
+        const TEXT_VA: u64 = 0x40_1000;
+        const TEXT_SIZE: usize = 0x200;
+        const MD_TEXT_VA: u64 = 0x40_1040;
+        const FN_ENTRY: u32 = 0x10;
+        const RODATA_OFF: usize = 0x1200;
+        const RODATA_VA: u64 = 0x40_2000;
+        const RODATA_SZ: usize = 0x200;
+        const DATA_OFF: usize = 0x1400;
+        const DATA_VA: u64 = 0x40_3000;
+        const DATA_SZ: usize = 0x100;
+        const SHSTR_OFF: usize = 0x1500;
+
+        let shstr = b"\0.text\0.rodata\0.data\0.shstrtab\0";
+        let shoff = SHSTR_OFF + ((shstr.len() + 15) & !15);
+        let mut buf = vec![0u8; shoff + 5 * 64];
+
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&machine.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&5u16.to_le_bytes());
+        buf[62..64].copy_from_slice(&4u16.to_le_bytes());
+
+        let fn_file_off = TEXT_OFF + (MD_TEXT_VA - TEXT_VA) as usize + FN_ENTRY as usize;
+        buf[fn_file_off..fn_file_off + fn_body.len()].copy_from_slice(fn_body);
+
+        const FN_OFF: u64 = 0x80;
+        const PCLN_OFF: u64 = 0x100;
+        buf[RODATA_OFF..RODATA_OFF + 4].copy_from_slice(&0xffff_fff1u32.to_le_bytes());
+        buf[RODATA_OFF + 6] = 1;
+        buf[RODATA_OFF + 7] = 8;
+        buf[RODATA_OFF + 8..RODATA_OFF + 16].copy_from_slice(&1u64.to_le_bytes());
+        buf[RODATA_OFF + 24..RODATA_OFF + 32].copy_from_slice(&0u64.to_le_bytes()); // textStart == 0
+        buf[RODATA_OFF + 32..RODATA_OFF + 40].copy_from_slice(&FN_OFF.to_le_bytes());
+        buf[RODATA_OFF + 64..RODATA_OFF + 72].copy_from_slice(&PCLN_OFF.to_le_bytes());
+
+        let name = b"google3/authclient.checkFreeTierEligibility\0";
+        buf[RODATA_OFF + FN_OFF as usize..RODATA_OFF + FN_OFF as usize + name.len()]
+            .copy_from_slice(name);
+
+        let functab = RODATA_OFF + PCLN_OFF as usize;
+        buf[functab..functab + 4].copy_from_slice(&FN_ENTRY.to_le_bytes());
+        buf[functab + 4..functab + 8].copy_from_slice(&0x10u32.to_le_bytes());
+        buf[functab + 8..functab + 12]
+            .copy_from_slice(&(FN_ENTRY + fn_body.len() as u32).to_le_bytes());
+        buf[functab + 0x10..functab + 0x14].copy_from_slice(&FN_ENTRY.to_le_bytes());
+        buf[functab + 0x14..functab + 0x18].copy_from_slice(&0u32.to_le_bytes());
+
+        // runtime.firstmoduledata
+        buf[DATA_OFF..DATA_OFF + 8].copy_from_slice(&RODATA_VA.to_le_bytes());
+        buf[DATA_OFF + 8..DATA_OFF + 16].copy_from_slice(&(RODATA_VA + FN_OFF).to_le_bytes());
+        buf[DATA_OFF + 176..DATA_OFF + 184].copy_from_slice(&MD_TEXT_VA.to_le_bytes());
+        buf[DATA_OFF + 184..DATA_OFF + 192].copy_from_slice(&(TEXT_VA + 0x200).to_le_bytes());
+
+        buf[SHSTR_OFF..SHSTR_OFF + shstr.len()].copy_from_slice(shstr);
+
+        let mut write_shdr =
+            |idx: usize, name_off: u32, sh_type: u32, flags: u64, addr: u64, off: usize, size: usize| {
+                let p = shoff + idx * 64;
+                buf[p..p + 4].copy_from_slice(&name_off.to_le_bytes());
+                buf[p + 4..p + 8].copy_from_slice(&sh_type.to_le_bytes());
+                buf[p + 8..p + 16].copy_from_slice(&flags.to_le_bytes());
+                buf[p + 16..p + 24].copy_from_slice(&addr.to_le_bytes());
+                buf[p + 24..p + 32].copy_from_slice(&(off as u64).to_le_bytes());
+                buf[p + 32..p + 40].copy_from_slice(&(size as u64).to_le_bytes());
+                buf[p + 48..p + 56].copy_from_slice(&8u64.to_le_bytes());
+            };
+        write_shdr(1, 1, 1, 6, TEXT_VA, TEXT_OFF, TEXT_SIZE);
+        write_shdr(2, 7, 1, 2, RODATA_VA, RODATA_OFF, RODATA_SZ);
+        write_shdr(3, 15, 1, 3, DATA_VA, DATA_OFF, DATA_SZ);
+        write_shdr(4, 21, 3, 0, 0, SHSTR_OFF, shstr.len());
+
+        (buf, fn_file_off)
+    }
+
+    #[test]
+    fn gopclntab_first_moduledata_and_x64_selected_tier_gate() {
+        let mut fn_body = vec![0u8; 0x40];
+        fn_body[0x00..0x04].copy_from_slice(&[0x84, 0xc0, 0x0f, 0x84]);
+        fn_body[0x04..0x08].copy_from_slice(&0x10u32.to_le_bytes());
+        fn_body[0x18..0x1b].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+
+        let (elf, fn_off) = build_synthetic_elf64_with_moduledata(62, &fn_body);
+        let (patched_opt, analyses) = patch_free_tier_bytes(&elf).unwrap();
+        let patched = patched_opt.expect("expected x64 selected-tier patch");
+        assert_eq!(analyses.len(), 1);
+        assert_eq!(analyses[0].status, FreeTierStatus::Unpatched);
+        assert_eq!(analyses[0].branch_offset, fn_off + 0x02);
+        assert_eq!(&patched[fn_off + 0x02..fn_off + 0x08], &[0x90, 0xe9, 0x10, 0x00, 0x00, 0x00]);
+
+        let (patched_opt2, analyses2) = patch_free_tier_bytes(&patched).unwrap();
+        assert!(patched_opt2.is_none());
+        assert_eq!(analyses2[0].status, FreeTierStatus::Patched);
+    }
+
+    #[test]
+    fn arm64_selected_tier_gate_roundtrip() {
+        let mut fn_body = vec![0u8; 0x30];
+        let cbz: u32 = 0x3400_0000 | (5u32 << 5);
+        fn_body[0x04..0x08].copy_from_slice(&cbz.to_le_bytes());
+        fn_body[0x18..0x1c].copy_from_slice(&0xaa1f_03e0u32.to_le_bytes());
+        fn_body[0x1c..0x20].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+
+        let (elf, fn_off) = build_synthetic_elf64_with_moduledata(183, &fn_body);
+        let (patched_opt, analyses) = patch_free_tier_bytes(&elf).unwrap();
+        let patched = patched_opt.expect("expected arm64 selected-tier patch");
+        assert_eq!(analyses[0].status, FreeTierStatus::Unpatched);
+        assert_eq!(analyses[0].branch_offset, fn_off + 0x04);
+        assert_eq!(
+            u32::from_le_bytes(patched[fn_off + 0x04..fn_off + 0x08].try_into().unwrap()),
+            0x1400_0005
+        );
+
+        let (patched_opt2, analyses2) = patch_free_tier_bytes(&patched).unwrap();
+        assert!(patched_opt2.is_none());
+        assert_eq!(analyses2[0].status, FreeTierStatus::Patched);
+    }
+
+    #[test]
+    fn selected_tier_gate_ambiguous_fails_closed() {
+        let mut fn_body = vec![0u8; 0x40];
+        fn_body[0x00..0x02].copy_from_slice(&[0x0f, 0x84]);
+        fn_body[0x02..0x06].copy_from_slice(&0x1au32.to_le_bytes());
+        fn_body[0x08..0x0a].copy_from_slice(&[0x0f, 0x84]);
+        fn_body[0x0a..0x0e].copy_from_slice(&0x12u32.to_le_bytes());
+        fn_body[0x20..0x23].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+
+        let res = analyze_x64_selected_tier_gate(
+            &fn_body,
+            BinaryFormat::Elf64,
+            &FuncRange {
+                start: 0,
+                end: fn_body.len(),
             },
         );
         assert_eq!(res.status, FreeTierStatus::Ambiguous);
